@@ -4,13 +4,18 @@
     <meta charset="UTF-8" />
     <link rel="icon" type="image/svg+xml" href="/vite.svg" />
     <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-    <title>CampusFlow - Event Management Platform</title>
+    <title>CampusFlow</title>
     <link rel="preconnect" href="https://fonts.googleapis.com">
     <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
-    <link href="https://fonts.googleapis.com/css2?family=Inter:wght@300;400;500;600;700;800&family=Outfit:wght@400;500;600;700;800;900&display=swap" rel="stylesheet">
+    <!-- Inter is the open substitute for SF Pro on non-Apple platforms. Weights are
+         limited to the template's ladder: 300 / 400 / 600. -->
+    <link href="https://fonts.googleapis.com/css2?family=Inter:wght@300;400;600&display=swap" rel="stylesheet">
+    <meta name="theme-color" content="#f5f5f7" media="(prefers-color-scheme: light)">
+    <meta name="theme-color" content="#252527" media="(prefers-color-scheme: dark)">
+    <meta name="description" content="CampusFlow — department event registration, QR ticketing, gate check-in and automated On-Duty letters.">
     <script src="https://accounts.google.com/gsi/client" async defer></script>
   </head>
-  <body style="margin: 0; padding: 0; background-color: #0a0d16; color: #f3f4f6;">
+  <body>
     <div id="root"></div>
     <script type="module" src="/src/main.tsx"></script>
   </body>
