@@ -32,11 +32,35 @@ export class UsersService {
     return updated;
   }
 
-  static async getNotifications(userId: string) {
-    return prisma.notification.findMany({
-      where: { userId },
-      orderBy: { createdAt: 'desc' },
+  /**
+   * The bell menu pages through these and shows an unread count, so all three values
+   * have to come back together — returning a bare array left the client's "load more"
+   * with nothing to compare against.
+   */
+  static async getNotifications(userId: string, page = 1, limit = 5) {
+    const take = Math.min(Math.max(limit, 1), 50);
+    const skip = (Math.max(page, 1) - 1) * take;
+
+    const [notifications, total, unread] = await Promise.all([
+      prisma.notification.findMany({
+        where: { userId },
+        orderBy: { createdAt: 'desc' },
+        skip,
+        take,
+      }),
+      prisma.notification.count({ where: { userId } }),
+      prisma.notification.count({ where: { userId, read: false } }),
+    ]);
+
+    return { notifications, total, unread, page: Math.max(page, 1) };
+  }
+
+  static async markAllNotificationsAsRead(userId: string) {
+    const { count } = await prisma.notification.updateMany({
+      where: { userId, read: false },
+      data: { read: true },
     });
+    return { updated: count };
   }
 
   static async markNotificationAsRead(notificationId: string, userId: string) {
