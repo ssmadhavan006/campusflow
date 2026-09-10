@@ -1,5 +1,6 @@
 import React, { useState, useEffect } from 'react';
 import { api } from '../../services/api';
+import { usePageMeta } from '../../hooks/usePageMeta';
 import { PaymentDialog } from '../../components/common/PaymentDialog';
 import { ConfirmationDialog } from '../../components/common/ConfirmationDialog';
 import {
@@ -54,6 +55,7 @@ interface Registration {
 }
 
 export const StudentRegistrations: React.FC = () => {
+  usePageMeta({ title: 'My Registrations' });
   const [registrations, setRegistrations] = useState<Registration[]>([]);
   const [loading, setLoading] = useState(true);
 
@@ -69,6 +71,7 @@ export const StudentRegistrations: React.FC = () => {
   const [paymentOpen, setPaymentOpen] = useState(false);
   const [payingRegId, setPayingRegId] = useState<string | null>(null);
   const [payingAmount, setPayingAmount] = useState<number>(0);
+  const [payingEventTitle, setPayingEventTitle] = useState<string>('');
 
   // Cancel Confirmation state
   const [cancelConfirmOpen, setCancelConfirmOpen] = useState(false);
@@ -113,9 +116,10 @@ export const StudentRegistrations: React.FC = () => {
     }
   };
 
-  const handleOpenPayment = (regId: string, price: string) => {
+  const handleOpenPayment = (regId: string, price: string, title: string) => {
     setPayingRegId(regId);
     setPayingAmount(Number(price));
+    setPayingEventTitle(title);
     setPaymentOpen(true);
   };
 
@@ -202,7 +206,7 @@ export const StudentRegistrations: React.FC = () => {
                         variant="contained"
                         color="warning"
                         startIcon={<PaymentIcon />}
-                        onClick={() => handleOpenPayment(reg.id, reg.event.price)}
+                        onClick={() => handleOpenPayment(reg.id, reg.event.price, reg.event.title)}
                       >
                         Complete Payment
                       </Button>
@@ -312,9 +316,13 @@ export const StudentRegistrations: React.FC = () => {
         open={paymentOpen}
         onClose={() => setPaymentOpen(false)}
         amount={payingAmount}
+        eventTitle={payingEventTitle}
         onSubmit={async (reference) => {
           await api.post(`/registrations/${payingRegId}/submit-reference`, { reference });
-          setAlert({ type: 'success', text: 'Payment reference submitted! Pending organizer verification.' });
+          setAlert({
+            type: 'success',
+            text: 'Reference submitted. Your seat is held until an organiser verifies it.',
+          });
           fetchRegistrations(page);
         }}
       />

@@ -1,5 +1,6 @@
 import React, { useState, useEffect } from 'react';
 import { api } from '../../services/api';
+import { usePageMeta } from '../../hooks/usePageMeta';
 import {
   Box,
   Typography,
@@ -12,6 +13,7 @@ import {
   TableRow,
   Paper,
   Button,
+  Alert,
 } from '@mui/material';
 import { GetApp as DownloadIcon } from '@mui/icons-material';
 
@@ -29,11 +31,13 @@ interface ODLetter {
 }
 
 export const StudentODs: React.FC = () => {
+  usePageMeta({ title: 'My OD Letters' });
   const [ods, setOds] = useState<ODLetter[]>([]);
   const [loading, setLoading] = useState(true);
 
   const [page, setPage] = useState(1);
   const [total, setTotal] = useState(0);
+  const [error, setError] = useState<string | null>(null);
   const limit = 5;
 
   const fetchODs = async (pageVal = 1) => {
@@ -54,6 +58,7 @@ export const StudentODs: React.FC = () => {
   }, []);
 
   const handleDownload = async (verificationId: string, eventTitle: string) => {
+    setError(null);
     try {
       const res = await api.get(`/od/download/${verificationId}`, {
         responseType: 'blob',
@@ -68,7 +73,7 @@ export const StudentODs: React.FC = () => {
       window.URL.revokeObjectURL(url);
     } catch (err) {
       console.error('Failed to download OD letter', err);
-      alert('Failed to download OD letter. Please try again.');
+      setError('Failed to download OD letter. Please try again.');
     }
   };
 
@@ -90,6 +95,8 @@ export const StudentODs: React.FC = () => {
           Download authenticated PDF On-Duty credentials for completed events.
         </Typography>
       </Box>
+
+      {error && <Alert severity="error" sx={{ mb: 3 }} onClose={() => setError(null)}>{error}</Alert>}
 
       {ods.length === 0 ? (
         <Box textAlign="center" py={6}>

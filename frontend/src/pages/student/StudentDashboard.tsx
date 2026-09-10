@@ -1,6 +1,7 @@
 import React, { useState, useEffect } from 'react';
 import { api } from '../../services/api';
 import { useAuth } from '../../context/AuthContext';
+import { usePageMeta } from '../../hooks/usePageMeta';
 import { Link } from 'react-router-dom';
 import {
   Grid,
@@ -40,6 +41,7 @@ interface UpcomingEvent {
 
 export const StudentDashboard: React.FC = () => {
   const { user } = useAuth();
+  usePageMeta({ title: 'Dashboard' });
   const [stats, setStats] = useState<Stats>({ activeRegs: 0, waitlistedRegs: 0, approvedODs: 0 });
   const [upcoming, setUpcoming] = useState<UpcomingEvent[]>([]);
   const [loading, setLoading] = useState(true);
