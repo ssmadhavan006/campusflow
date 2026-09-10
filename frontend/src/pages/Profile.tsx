@@ -1,5 +1,6 @@
 import React, { useState } from 'react';
 import { useAuth } from '../context/AuthContext';
+import { usePageMeta } from '../hooks/usePageMeta';
 import {
   Box,
   Card,
@@ -18,6 +19,7 @@ import { Person as ProfileIcon } from '@mui/icons-material';
 
 export const Profile: React.FC = () => {
   const { user, updateProfile } = useAuth();
+  usePageMeta({ title: 'Profile' });
   const [name, setName] = useState(user?.name || '');
   const [rollNumber, setRollNumber] = useState(user?.rollNumber || '');
   const [department, setDepartment] = useState(user?.department || '');

@@ -1,6 +1,7 @@
 import React, { useState, useEffect } from 'react';
 import { api } from '../../services/api';
 import { useAuth } from '../../context/AuthContext';
+import { usePageMeta } from '../../hooks/usePageMeta';
 import { ConfirmationDialog } from '../../components/common/ConfirmationDialog';
 import { Snackbar } from '@mui/material';
 import {
@@ -47,6 +48,7 @@ interface Event {
 }
 
 export const FacultyDashboard: React.FC = () => {
+  usePageMeta({ title: 'Approvals' });
   const { user } = useAuth();
   const [events, setEvents] = useState<Event[]>([]);
   const [loading, setLoading] = useState(true);

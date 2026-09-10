@@ -1,6 +1,8 @@
 import React, { useState, useEffect } from 'react';
 import { api } from '../../services/api';
 import { useAuth } from '../../context/AuthContext';
+import { usePageMeta } from '../../hooks/usePageMeta';
+import { ConfirmationDialog } from '../../components/common/ConfirmationDialog';
 import {
   Box,
   Typography,
@@ -83,6 +85,7 @@ const getActionColor = (action: string) => {
 };
 
 export const AdminDashboard: React.FC = () => {
+  usePageMeta({ title: 'Admin' });
   const { user } = useAuth();
   const [users, setUsers] = useState<User[]>([]);
   const [auditLogs, setAuditLogs] = useState<AuditLog[]>([]);
@@ -92,6 +95,7 @@ export const AdminDashboard: React.FC = () => {
   const [loading, setLoading] = useState(false);
   const [statsLoading, setStatsLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  const [deletingUserId, setDeletingUserId] = useState<string | null>(null);
 
   // User creation states
   const [createOpen, setCreateOpen] = useState(false);
@@ -251,12 +255,19 @@ export const AdminDashboard: React.FC = () => {
     }
   };
 
-  const handleDeleteUser = async (userId: string) => {
+  const handleDeleteUser = (userId: string) => {
     if (userId === user?.id) {
-      alert('You cannot delete your own admin account.');
+      setError('You cannot delete your own admin account.');
       return;
     }
-    if (!window.confirm('Are you sure you want to permanently delete this user account? This action is irreversible.')) return;
+    setError(null);
+    setDeletingUserId(userId);
+  };
+
+  const executeDeleteUser = async () => {
+    if (!deletingUserId) return;
+    const userId = deletingUserId;
+    setDeletingUserId(null);
     setError(null);
     try {
       await api.delete(`/admin/users/${userId}`);
@@ -490,7 +501,6 @@ export const AdminDashboard: React.FC = () => {
                 <Card sx={{
                   borderLeft: '4px solid #3b82f6',
                   borderRadius: 3,
-                  boxShadow: '0 4px 20px rgba(0,0,0,0.05)',
                   transition: 'transform 0.2s ease-in-out',
                   '&:hover': { transform: 'translateY(-4px)' }
                 }}>
@@ -522,7 +532,6 @@ export const AdminDashboard: React.FC = () => {
                 <Card sx={{
                   borderLeft: '4px solid #10b981',
                   borderRadius: 3,
-                  boxShadow: '0 4px 20px rgba(0,0,0,0.05)',
                   transition: 'transform 0.2s ease-in-out',
                   '&:hover': { transform: 'translateY(-4px)' }
                 }}>
@@ -554,7 +563,6 @@ export const AdminDashboard: React.FC = () => {
                 <Card sx={{
                   borderLeft: '4px solid #f59e0b',
                   borderRadius: 3,
-                  boxShadow: '0 4px 20px rgba(0,0,0,0.05)',
                   transition: 'transform 0.2s ease-in-out',
                   '&:hover': { transform: 'translateY(-4px)' }
                 }}>
@@ -586,7 +594,6 @@ export const AdminDashboard: React.FC = () => {
                 <Card sx={{
                   borderLeft: '4px solid #ec4899',
                   borderRadius: 3,
-                  boxShadow: '0 4px 20px rgba(0,0,0,0.05)',
                   transition: 'transform 0.2s ease-in-out',
                   '&:hover': { transform: 'translateY(-4px)' }
                 }}>
@@ -819,6 +826,16 @@ export const AdminDashboard: React.FC = () => {
           </DialogActions>
         </form>
       </Dialog>
+
+      <ConfirmationDialog
+        open={deletingUserId !== null}
+        title="Delete User Account"
+        message="Are you sure you want to permanently delete this user account? This action is irreversible."
+        severity="error"
+        confirmText="Delete"
+        onConfirm={executeDeleteUser}
+        onCancel={() => setDeletingUserId(null)}
+      />
     </Box>
   );
 };
