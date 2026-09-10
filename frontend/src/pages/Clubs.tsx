@@ -1,6 +1,8 @@
 import React, { useState, useEffect } from 'react';
 import { api } from '../services/api';
 import { useAuth } from '../context/AuthContext';
+import { usePageMeta } from '../hooks/usePageMeta';
+import { ConfirmationDialog } from '../components/common/ConfirmationDialog';
 import {
   Grid,
   Card,
@@ -58,6 +60,7 @@ interface ClubMember {
 
 export const Clubs: React.FC = () => {
   const { user } = useAuth();
+  usePageMeta({ title: 'Departments' });
   const [clubs, setClubs] = useState<Club[]>([]);
   const [loading, setLoading] = useState(true);
 
@@ -84,6 +87,14 @@ export const Clubs: React.FC = () => {
   const [editError, setEditError] = useState<string | null>(null);
   const [editLoading, setEditLoading] = useState(false);
 
+  const [listMessage, setListMessage] = useState<{ type: 'success' | 'error'; text: string } | null>(null);
+  const [confirmDialog, setConfirmDialog] = useState<{
+    title: string;
+    message: string;
+    severity: 'warning' | 'error';
+    onConfirm: () => void;
+  } | null>(null);
+
   const handleOpenEdit = (club: Club) => {
     setEditClub(club);
     setEditName(club.name);
@@ -107,38 +118,60 @@ export const Clubs: React.FC = () => {
     }
   };
 
-  const handleDeleteClub = async (clubId: string) => {
-    if (!window.confirm('Are you sure you want to delete this department? All events associated with it will remain.')) return;
-    try {
-      await api.delete(`/clubs/${clubId}`);
-      fetchClubs();
-    } catch (err: any) {
-      alert(err.response?.data?.message || 'Failed to delete club.');
-    }
+  const handleDeleteClub = (clubId: string) => {
+    setConfirmDialog({
+      title: 'Delete Department',
+      message: 'Are you sure you want to delete this department? All events associated with it will remain.',
+      severity: 'error',
+      onConfirm: async () => {
+        setConfirmDialog(null);
+        try {
+          await api.delete(`/clubs/${clubId}`);
+          setListMessage({ type: 'success', text: 'Department deleted.' });
+          fetchClubs();
+        } catch (err: any) {
+          setListMessage({ type: 'error', text: err.response?.data?.message || 'Failed to delete club.' });
+        }
+      },
+    });
   };
 
-  const handleLeaveClub = async (clubId: string) => {
-    if (!window.confirm('Are you sure you want to leave this department?')) return;
-    try {
-      await api.delete(`/clubs/${clubId}/leave`);
-      alert('Successfully left the club.');
-      fetchClubs();
-    } catch (err: any) {
-      alert(err.response?.data?.message || 'Failed to leave club.');
-    }
+  const handleLeaveClub = (clubId: string) => {
+    setConfirmDialog({
+      title: 'Leave Department',
+      message: 'Are you sure you want to leave this department?',
+      severity: 'warning',
+      onConfirm: async () => {
+        setConfirmDialog(null);
+        try {
+          await api.delete(`/clubs/${clubId}/leave`);
+          setListMessage({ type: 'success', text: 'Successfully left the club.' });
+          fetchClubs();
+        } catch (err: any) {
+          setListMessage({ type: 'error', text: err.response?.data?.message || 'Failed to leave club.' });
+        }
+      },
+    });
   };
 
-  const handleRemoveMember = async (userId: string) => {
-    if (!window.confirm('Are you sure you want to remove this member?')) return;
-    try {
-      await api.delete(`/clubs/${selectedClub!.id}/members/${userId}`);
-      setInviteSuccess('Member successfully removed.');
-      const res = await api.get(`/clubs/${selectedClub!.id}`);
-      setMembers(res.data.data.club.members);
-      fetchClubs(); // update counts
-    } catch (err: any) {
-      setInviteError(err.response?.data?.message || 'Failed to remove member.');
-    }
+  const handleRemoveMember = (userId: string) => {
+    setConfirmDialog({
+      title: 'Remove Member',
+      message: 'Are you sure you want to remove this member?',
+      severity: 'warning',
+      onConfirm: async () => {
+        setConfirmDialog(null);
+        try {
+          await api.delete(`/clubs/${selectedClub!.id}/members/${userId}`);
+          setInviteSuccess('Member successfully removed.');
+          const res = await api.get(`/clubs/${selectedClub!.id}`);
+          setMembers(res.data.data.club.members);
+          fetchClubs(); // update counts
+        } catch (err: any) {
+          setInviteError(err.response?.data?.message || 'Failed to remove member.');
+        }
+      },
+    });
   };
 
   const handleUpdateMemberRole = async (userId: string, newRole: string) => {
@@ -227,6 +260,12 @@ export const Clubs: React.FC = () => {
 
   return (
     <Box>
+      {listMessage && (
+        <Alert severity={listMessage.type} sx={{ mb: 3 }} onClose={() => setListMessage(null)}>
+          {listMessage.text}
+        </Alert>
+      )}
+
       <Box display="flex" justifyContent="space-between" alignItems="center" mb={4}>
         <Box>
           <Typography variant="h4" sx={{ fontWeight: 'bold', mb: 1 }}>
@@ -505,6 +544,15 @@ export const Clubs: React.FC = () => {
           <Button onClick={() => setMembersOpen(false)}>Close</Button>
         </DialogActions>
       </Dialog>
+
+      <ConfirmationDialog
+        open={confirmDialog !== null}
+        title={confirmDialog?.title || ''}
+        message={confirmDialog?.message || ''}
+        severity={confirmDialog?.severity}
+        onConfirm={() => confirmDialog?.onConfirm()}
+        onCancel={() => setConfirmDialog(null)}
+      />
     </Box>
   );
 };
