@@ -1,7 +1,11 @@
-import { rateLimiter } from '../middleware/rateLimit.middleware';
+import { rateLimiter, __resetRateLimiterStoreForTests } from '../middleware/rateLimit.middleware';
 import { Request, Response } from 'express';
 
 describe('Rate Limiting Middleware Test', () => {
+  beforeEach(() => {
+    __resetRateLimiterStoreForTests();
+  });
+
   it('should allow requests below limit and return 429 when limit is exceeded', () => {
     const middleware = rateLimiter({
       windowMs: 5000,

@@ -5,6 +5,15 @@ import { AuthService } from '../modules/auth/auth.service';
 const prisma = new PrismaClient();
 
 describe('Refresh Token Rotation & Theft Prevention Test', () => {
+  let userId: string | undefined;
+
+  afterEach(async () => {
+    if (userId) {
+      await prisma.user.delete({ where: { id: userId } }).catch(() => {});
+      userId = undefined;
+    }
+  });
+
   it('should rotate active tokens, block replay attempts, and revoke all sessions', async () => {
     const email = `test-sec-${Date.now()}@campusflow.com`;
     const name = 'Security Test User';
@@ -15,6 +24,7 @@ describe('Refresh Token Rotation & Theft Prevention Test', () => {
       passwordHash: password,
       name,
     });
+    userId = user.id;
 
     await prisma.user.update({
       where: { id: user.id },
@@ -56,8 +66,6 @@ describe('Refresh Token Rotation & Theft Prevention Test', () => {
       where: { userId: user.id, action: 'REFRESH_TOKEN_THEFT_DETECTED' },
     });
     expect(theftLogs.length).toBe(1);
-
-    await prisma.user.delete({ where: { id: user.id } });
   });
 
 });
