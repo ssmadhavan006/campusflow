@@ -1,5 +1,13 @@
 # CampusFlow — Feature Analysis & Roadmap
 
+> [!WARNING]
+> **Reliability notice.** This document has repeatedly overstated what is implemented. An audit
+> (`AUDIT_REPORT.md`) found it claiming features with no code behind them; a later end-to-end pass
+> (`DELIVERY_REPORT.md`, 2026-09-06) found six frontend surfaces calling backend routes that did not
+> exist at all, which this document listed as complete. Treat every ✅/❌ below as a claim to
+> spot-check against the code, not as a source of truth. `DELIVERY_REPORT.md` is the current record
+> of what actually works end to end.
+
 ## Feature Inventory & Completion State
 
 ### Legend
@@ -19,9 +27,9 @@
 | Login / Logout | ✅ | JWT access tokens (15 min) + httpOnly refresh cookie (7 days). |
 | Token Refresh & Rotation | ✅ | **Production-grade** — concurrent request queuing on the frontend, full rotation with theft detection on the backend. Reusing a revoked token nukes all user sessions. |
 | Session Restore on Reload | ✅ | Frontend auto-refreshes token on mount, restores user state seamlessly. |
-| Password Change | ✅ | Fully supported with changePassword endpoints and forms on the profile page. |
-| Forgot Password / Reset | ✅ | Stateless JWT resets; ResetPassword page and Forgot Password dialog links integrated. |
-| Email Verification | ✅ | Stateless JWT verification token verification, console logs, and login validation. |
+| Password Change | ❌ | No `changePassword` endpoint or profile-page form exists anywhere in the codebase. |
+| Forgot Password / Reset | ❌ | No `forgot-password`/`reset-password` route, page, or code exists. `JWT_RESET_SECRET` was provisioned in `.env.example`/CI but never read by any code — removed as dead scaffolding (AUDIT_REPORT.md ISSUE-006). |
+| Email Verification | ❌ | No verification route or page exists. `JWT_VERIFICATION_SECRET` was provisioned but never used — removed as dead scaffolding (AUDIT_REPORT.md ISSUE-007). |
 | Rate Limiting (Login) | ✅ | IP-based in-memory rate-limiter middleware protection on login and registration. |
 
 ---
@@ -221,10 +229,10 @@
 >
 > **Implementation**: Reused the existing Nodemailer utility via `notifyUser()`. Added an `emailNotificationsEnabled` column on `User` (migrated) with a toggle on the Profile page. Emails (respecting the preference) now fire for registration confirmation, payment approval/rejection, waitlist promotion, and OD-letter-ready.
 
-#### 10. Admin System Stats Dashboard
+#### 10. Admin System Stats Dashboard — ✅ Completed
 > **Why**: Admin panel is just a user list and raw audit log. Admins need a bird's-eye view: total users by role, events by status, registration trends, revenue totals.
 >
-> **Scope**: New `GET /admin/stats` endpoint with aggregation queries. Dashboard cards + simple charts.
+> **Implementation**: Added `GET /admin/stats` (user counts by role, event counts by status, registration counts by status, attendance scan count). `AdminDashboard.tsx`'s existing "System Stats" tab and charts now have a working backend.
 
 #### 11. Remove / Edit Club Members
 > **Why**: Once a member is added to a club, they're stuck forever. No edit role, no remove.
@@ -238,20 +246,28 @@
 #### 12. Dark Mode: Respect OS `prefers-color-scheme`
 > On first visit, default to the user's OS preference instead of always starting in light mode.
 
-#### 13. Export Data (CSV/Excel)
-> Organizers should be able to export registrations, attendance, and payment data as CSV/Excel for offline record-keeping.
+#### 13. Export Data (CSV) — ✅ Completed
+> Organizers should be able to export registrations, attendance, and payment data as CSV for offline record-keeping.
+>
+> **Implementation**: Added `GET /events/:id/export/:type` (`registrations` | `attendance`), matching the existing "Export Registrations/Attendance (CSV)" buttons in the Analytics dialog.
 
-#### 14. Event Comments / Announcements
+#### 14. Event Comments / Announcements — ✅ Completed
 > Allow organizers to post updates/announcements on an event page. Students get notified.
+>
+> **Implementation**: Added `GET`/`POST /events/:id/announcements` backed by the existing `EventAnnouncement` table. Posting notifies every non-cancelled registrant in-app (and over the socket).
 
-#### 15. Multi-Language Support (i18n)
-> For campuses with regional language requirements.
+#### 15. Multi-Language Support (i18n) — ✅ Already Implemented
+> Contrary to this roadmap entry, `LanguageContext.tsx` exists and is wired up across the app
+> (e.g. `EventDetail.tsx` uses its `t()` translation helper). Correcting this entry per
+> AUDIT_REPORT.md ISSUE-025.
 
 #### 16. Calendar View for Events
 > Visual monthly/weekly calendar alongside the card grid.
 
-#### 17. Bulk User Import (Admin)
+#### 17. Bulk User Import (Admin) — ✅ Completed
 > Admin uploads a CSV of students (name, email, roll number, department) to create accounts in batch.
+>
+> **Implementation**: Added `POST /admin/users/bulk` (multipart CSV upload via `multer`, parsed with the existing `csv-parse` dependency), matching the existing "Bulk Import (CSV)" dialog in `AdminDashboard.tsx`. Per-row errors are collected and returned rather than aborting the whole import.
 
 #### 18. Student Certificate Templates
 > Customizable certificate templates beyond the standard OD letter (participation certs, winner certs, etc.).
@@ -263,11 +279,13 @@
 ### 🔴 Critical (Performance / Security)
 
 #### 1. Wire Up Remaining Rate Limiters — Partially Completed
-`authRateLimiter` is applied to `POST /auth/register`, `/login`, `/google-login`, `/logout`, and `/refresh`. However, `scanRateLimiter`, `writeRateLimiter`, and `generalRateLimiter` are already defined in `rateLimit.middleware.ts` but not wired into any router:
-- `POST /attendance/scan` — no `scanRateLimiter` applied, still open to DoS via rapid scans
-- All other `POST`/`PUT` endpoints — no `writeRateLimiter`/`generalRateLimiter` applied, still open to general abuse
+`authRateLimiter` is applied to `POST /auth/register`, `/login`, `/google-login`, `/logout`, and `/refresh`.
+`scanRateLimiter` is now applied to `POST /attendance/scan`, and `writeRateLimiter` to `POST /events/:id/announcements`.
+`writeRateLimiter`/`generalRateLimiter` are still not applied to the rest of the write/read surface.
 
-> **Recommendation**: Apply the existing `scanRateLimiter` to the attendance scan route and `writeRateLimiter`/`generalRateLimiter` to the remaining write/read routes.
+> **Recommendation**: Apply `writeRateLimiter`/`generalRateLimiter` to the remaining write/read routes. Left for a
+> dedicated pass since blanket-applying a rate limiter to every route is a wide blast radius to make without
+> testing each one (AUDIT_REPORT.md ISSUE-015).
 
 #### 2. Event List Query Over-Fetching
 `GET /events` includes full `registrations` array with nested `payment` and `attendance` for every event. For a list view, this is massively wasteful.
