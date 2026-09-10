@@ -1,6 +1,7 @@
 import React, { useState } from 'react';
 import { useNavigate } from 'react-router-dom';
 import { useAuth } from '../../context/AuthContext';
+import { usePageMeta } from '../../hooks/usePageMeta';
 import {
   Box,
   Card,
@@ -10,6 +11,7 @@ import {
   Typography,
   Alert,
   FormControl,
+  FormHelperText,
   InputLabel,
   Select,
   MenuItem,
@@ -19,16 +21,22 @@ export const CompleteProfile: React.FC = () => {
   const { user, updateProfile } = useAuth();
   const navigate = useNavigate();
 
+  usePageMeta({ title: 'Complete Your Profile' });
+
   const [rollNumber, setRollNumber] = useState('');
   const [department, setDepartment] = useState('');
   const [className, setClassName] = useState('');
   const [section, setSection] = useState('');
   const [error, setError] = useState<string | null>(null);
+  const [departmentTouched, setDepartmentTouched] = useState(false);
   const [loading, setLoading] = useState(false);
+
+  const departmentMissing = departmentTouched && !department;
 
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!department) {
+      setDepartmentTouched(true);
       setError('Department is required.');
       return;
     }
@@ -77,13 +85,25 @@ export const CompleteProfile: React.FC = () => {
 
           {error && <Alert severity="error" sx={{ mb: 2 }}>{error}</Alert>}
 
-          <form onSubmit={handleSubmit}>
-            <FormControl fullWidth size="small" sx={{ mb: 2 }} required>
+          {/*
+            noValidate: this Select's required-ness is already enforced by handleSubmit's
+            own check below, shown via the FormHelperText. Without noValidate, the browser's
+            native constraint-validation bubble for the hidden input MUI renders behind a
+            Select fires first, and — because that hidden input isn't visually where the
+            dropdown is — the bubble ends up overlapping the *next* field instead of this
+            one, which is confusing rather than helpful.
+          */}
+          <form onSubmit={handleSubmit} noValidate>
+            <FormControl fullWidth size="small" sx={{ mb: 2 }} required error={departmentMissing}>
               <InputLabel>Department</InputLabel>
               <Select
                 value={department}
                 label="Department"
-                onChange={(e) => setDepartment(e.target.value)}
+                onChange={(e) => {
+                  setDepartment(e.target.value);
+                  setDepartmentTouched(true);
+                }}
+                onBlur={() => setDepartmentTouched(true)}
               >
                 <MenuItem value="CSE">Computer Science & Engineering (CSE)</MenuItem>
                 <MenuItem value="IT">Information Technology (IT)</MenuItem>
@@ -93,6 +113,7 @@ export const CompleteProfile: React.FC = () => {
                 <MenuItem value="CIVIL">Civil Engineering (CIVIL)</MenuItem>
                 <MenuItem value="MBA">Master of Business Administration (MBA)</MenuItem>
               </Select>
+              {departmentMissing && <FormHelperText>Department is required.</FormHelperText>}
             </FormControl>
 
             {user?.role === 'STUDENT' && (
