@@ -2,6 +2,7 @@ import { Request, Response, NextFunction } from 'express';
 import { EventsService } from './events.service';
 import { z } from 'zod';
 import { EventStatus } from '@prisma/client';
+import { wrapError } from '../../utils/errors';
 
 export const CreateEventSchema = z.object({
   body: z.object({
@@ -49,6 +50,12 @@ export const AddCoHostSchema = z.object({
   }),
 });
 
+export const PostAnnouncementSchema = z.object({
+  body: z.object({
+    content: z.string().min(1, 'Announcement content is required').max(2000, 'Announcement is too long'),
+  }),
+});
+
 export const ChangeStatusSchema = z.object({
   body: z.object({
     status: z.enum([
@@ -76,7 +83,7 @@ export class EventsController {
 
       return res.status(201).json({ status: 'success', data: { event } });
     } catch (error: any) {
-      return res.status(400).json({ status: 'fail', message: error.message });
+      return next(wrapError(error));
     }
   }
 
@@ -94,7 +101,7 @@ export class EventsController {
 
       return res.status(200).json({ status: 'success', data: { event } });
     } catch (error: any) {
-      return res.status(400).json({ status: 'fail', message: error.message });
+      return next(wrapError(error));
     }
   }
 
@@ -103,7 +110,7 @@ export class EventsController {
       const event = await EventsService.submitForApproval(req.params.id, req.user!.id);
       return res.status(200).json({ status: 'success', data: { event } });
     } catch (error: any) {
-      return res.status(400).json({ status: 'fail', message: error.message });
+      return next(wrapError(error));
     }
   }
 
@@ -113,7 +120,7 @@ export class EventsController {
       const event = await EventsService.reviewEvent(req.params.id, req.user!.id, approved, comments);
       return res.status(200).json({ status: 'success', data: { event } });
     } catch (error: any) {
-      return res.status(400).json({ status: 'fail', message: error.message });
+      return next(wrapError(error));
     }
   }
 
@@ -128,7 +135,7 @@ export class EventsController {
       );
       return res.status(200).json({ status: 'success', data: { coHost } });
     } catch (error: any) {
-      return res.status(400).json({ status: 'fail', message: error.message });
+      return next(wrapError(error));
     }
   }
 
@@ -143,7 +150,7 @@ export class EventsController {
       );
       return res.status(200).json({ status: 'success', data: { event } });
     } catch (error: any) {
-      return res.status(400).json({ status: 'fail', message: error.message });
+      return next(wrapError(error));
     }
   }
 
@@ -186,7 +193,7 @@ export class EventsController {
       const event = await EventsService.getEventById(req.params.id, req.user!.id, req.user!.role);
       return res.status(200).json({ status: 'success', data: { event } });
     } catch (error: any) {
-      return res.status(404).json({ status: 'fail', message: error.message });
+      return next(wrapError(error));
     }
   }
 
@@ -195,7 +202,50 @@ export class EventsController {
       await EventsService.deleteEvent(req.params.id, req.user!.id);
       return res.status(200).json({ status: 'success', message: 'Event successfully removed.' });
     } catch (error: any) {
-      return res.status(400).json({ status: 'fail', message: error.message });
+      return next(wrapError(error));
+    }
+  }
+
+  static async getAnalytics(req: Request, res: Response, next: NextFunction) {
+    try {
+      const analytics = await EventsService.getEventAnalytics(req.params.id, req.user!.id, req.user!.role);
+      return res.status(200).json({ status: 'success', data: { analytics } });
+    } catch (error: any) {
+      return next(wrapError(error));
+    }
+  }
+
+  static async exportCsv(req: Request, res: Response, next: NextFunction) {
+    try {
+      const type = req.params.type;
+      if (type !== 'registrations' && type !== 'attendance') {
+        return res.status(400).json({ status: 'fail', message: 'Export type must be "registrations" or "attendance".' });
+      }
+      const csv = await EventsService.exportEventCsv(req.params.id, type, req.user!.id, req.user!.role);
+      res.setHeader('Content-Type', 'text/csv');
+      res.setHeader('Content-Disposition', `attachment; filename=event_${req.params.id}_${type}.csv`);
+      return res.status(200).send(csv);
+    } catch (error: any) {
+      return next(wrapError(error));
+    }
+  }
+
+  static async getAnnouncements(req: Request, res: Response, next: NextFunction) {
+    try {
+      const announcements = await EventsService.getAnnouncements(req.params.id);
+      return res.status(200).json({ status: 'success', data: { announcements } });
+    } catch (error: any) {
+      return next(wrapError(error));
+    }
+  }
+
+  static async postAnnouncement(req: Request, res: Response, next: NextFunction) {
+    try {
+      const { content } = req.body;
+      const announcement = await EventsService.postAnnouncement(req.params.id, content, req.user!.id, req.user!.role);
+      return res.status(201).json({ status: 'success', data: { announcement } });
+    } catch (error: any) {
+      return next(wrapError(error));
     }
   }
 }
