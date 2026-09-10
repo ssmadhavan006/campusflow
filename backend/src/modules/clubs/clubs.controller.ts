@@ -2,6 +2,8 @@ import { Request, Response, NextFunction } from 'express';
 import { ClubsService } from './clubs.service';
 import { z } from 'zod';
 import { prisma } from '../../config/db';
+import { CLUB_MEMBER_ROLES } from '../../utils/clubRoles';
+import { wrapError } from '../../utils/errors';
 
 export const CreateClubSchema = z.object({
   body: z.object({
@@ -10,11 +12,24 @@ export const CreateClubSchema = z.object({
   }),
 });
 
+export const UpdateClubSchema = z.object({
+  body: z.object({
+    name: z.string().min(3, 'Club name must be at least 3 characters').optional(),
+    description: z.string().max(500, 'Description is too long').optional(),
+  }),
+});
+
+export const UpdateMemberRoleSchema = z.object({
+  body: z.object({
+    role: z.enum(CLUB_MEMBER_ROLES),
+  }),
+});
+
 export const JoinClubSchema = z.object({
   body: z.object({
     userId: z.string().uuid('Invalid user ID').optional(),
     email: z.string().email('Invalid email').optional(),
-    role: z.enum(['STUDENT', 'MEMBER', 'FACULTY', 'HOD', 'LEADER']).optional(),
+    role: z.enum(CLUB_MEMBER_ROLES).optional(),
   }),
 });
 
@@ -25,7 +40,7 @@ export class ClubsController {
       const club = await ClubsService.createClub(name, description, req.user!.id);
       return res.status(201).json({ status: 'success', data: { club } });
     } catch (error: any) {
-      return res.status(400).json({ status: 'fail', message: error.message });
+      return next(wrapError(error));
     }
   }
 
@@ -43,7 +58,68 @@ export class ClubsController {
       const club = await ClubsService.getClub(req.params.id);
       return res.status(200).json({ status: 'success', data: { club } });
     } catch (error: any) {
-      return res.status(404).json({ status: 'fail', message: error.message });
+      return next(wrapError(error));
+    }
+  }
+
+  static async update(req: Request, res: Response, next: NextFunction) {
+    try {
+      const club = await ClubsService.updateClub(
+        req.params.id,
+        req.body,
+        req.user!.id,
+        req.user!.role
+      );
+      return res.status(200).json({ status: 'success', data: { club } });
+    } catch (error: any) {
+      return next(wrapError(error));
+    }
+  }
+
+  static async remove(req: Request, res: Response, next: NextFunction) {
+    try {
+      await ClubsService.deleteClub(req.params.id, req.user!.id, req.user!.role);
+      return res.status(200).json({ status: 'success', data: null });
+    } catch (error: any) {
+      return next(wrapError(error));
+    }
+  }
+
+  static async leave(req: Request, res: Response, next: NextFunction) {
+    try {
+      await ClubsService.leaveClub(req.params.id, req.user!.id);
+      return res.status(200).json({ status: 'success', data: null });
+    } catch (error: any) {
+      return next(wrapError(error));
+    }
+  }
+
+  static async removeMember(req: Request, res: Response, next: NextFunction) {
+    try {
+      await ClubsService.removeMember(
+        req.params.id,
+        req.params.userId,
+        req.user!.id,
+        req.user!.role
+      );
+      return res.status(200).json({ status: 'success', data: null });
+    } catch (error: any) {
+      return next(wrapError(error));
+    }
+  }
+
+  static async updateMemberRole(req: Request, res: Response, next: NextFunction) {
+    try {
+      const member = await ClubsService.updateMemberRole(
+        req.params.id,
+        req.params.userId,
+        req.body.role,
+        req.user!.id,
+        req.user!.role
+      );
+      return res.status(200).json({ status: 'success', data: { member } });
+    } catch (error: any) {
+      return next(wrapError(error));
     }
   }
 
@@ -93,7 +169,7 @@ export class ClubsController {
       const member = await ClubsService.joinClub(clubId, targetUserId, role);
       return res.status(201).json({ status: 'success', data: { member } });
     } catch (error: any) {
-      return res.status(400).json({ status: 'fail', message: error.message });
+      return next(wrapError(error));
     }
   }
 }
