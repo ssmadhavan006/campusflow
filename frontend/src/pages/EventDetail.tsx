@@ -3,6 +3,7 @@ import { useParams, useNavigate, Link } from 'react-router-dom';
 import { api, getUploadUrl } from '../services/api';
 import { useAuth } from '../context/AuthContext';
 import { useLanguage } from '../context/LanguageContext';
+import { usePageMeta } from '../hooks/usePageMeta';
 import {
   Box,
   Card,
@@ -56,6 +57,14 @@ export const EventDetail: React.FC = () => {
   const [actionLoading, setActionLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [success, setSuccess] = useState<string | null>(null);
+  const [posterBroken, setPosterBroken] = useState(false);
+
+  usePageMeta({
+    title: event?.title,
+    description: event?.description,
+    og: event ? { title: event.title, description: event.description } : undefined,
+    canonical: true,
+  });
 
   const fetchEventDetails = async () => {
     try {
@@ -66,6 +75,7 @@ export const EventDetail: React.FC = () => {
 
       const ev = eventRes.data.data.event;
       setEvent(ev);
+      setPosterBroken(false);
 
       api.get(`/events/${id}/announcements`)
         .then(res => setAnnouncements(res.data.data.announcements || []))
@@ -165,11 +175,12 @@ export const EventDetail: React.FC = () => {
             </Box>
           </Box>
 
-          {event.poster && (
+          {event.poster && !posterBroken && (
             <Box sx={{ width: '100%', mb: 4, borderRadius: 3, overflow: 'hidden', border: '1px solid', borderColor: 'divider' }}>
               <img
                 src={getUploadUrl(event.poster)}
                 alt={event.title}
+                onError={() => setPosterBroken(true)}
                 style={{ width: '100%', height: 'auto', display: 'block' }}
               />
             </Box>

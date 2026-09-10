@@ -2,6 +2,7 @@ import React, { useState, useEffect } from 'react';
 import { Link } from 'react-router-dom';
 import { api, getUploadUrl } from '../services/api';
 import { useAuth } from '../context/AuthContext';
+import { usePageMeta } from '../hooks/usePageMeta';
 import { useThemeMode } from '../context/ThemeModeContext';
 import { useLanguage } from '../context/LanguageContext';
 import { PaymentDialog } from '../components/common/PaymentDialog';
@@ -63,9 +64,14 @@ export const EventsList: React.FC = () => {
   const { user } = useAuth();
   const { mode } = useThemeMode();
   const { language, t } = useLanguage();
+  usePageMeta({ title: 'Events' });
   const [events, setEvents] = useState<Event[]>([]);
   const [registrations, setRegistrations] = useState<Registration[]>([]);
   const [loading, setLoading] = useState(true);
+  // Posters whose file is missing on the server (e.g. an orphaned upload) 404 instead of
+  // loading — this tracks those so the card falls back to the same placeholder used for
+  // events with no poster at all, instead of a broken-image icon.
+  const [brokenPosters, setBrokenPosters] = useState<Set<string>>(new Set());
 
   const [viewType, setViewType] = useState<'grid' | 'calendar'>('grid');
   const [currentMonth, setCurrentMonth] = useState(new Date());
@@ -110,10 +116,13 @@ export const EventsList: React.FC = () => {
   const [paymentOpen, setPaymentOpen] = useState(false);
   const [payingRegId, setPayingRegId] = useState<string | null>(null);
   const [payingAmount, setPayingAmount] = useState<number>(0);
+  const [payingEventTitle, setPayingEventTitle] = useState<string>('');
 
   // Delete Confirmation state
   const [deleteConfirmOpen, setDeleteConfirmOpen] = useState(false);
   const [deletingEventId, setDeletingEventId] = useState<string | null>(null);
+  const [cancelConfirmOpen, setCancelConfirmOpen] = useState(false);
+  const [cancellingRegId, setCancellingRegId] = useState<string | null>(null);
 
   // General Dialog/Alert status
   const [message, setMessage] = useState<{ type: 'success' | 'error'; text: string } | null>(null);
@@ -158,7 +167,7 @@ export const EventsList: React.FC = () => {
   }, [user, clubId, statusFilter, feeType, dateFrom, dateTo, availableOnly]);
 
 
-  const handleRegister = async (eventId: string, price: string) => {
+  const handleRegister = async (eventId: string, price: string, title: string) => {
     setMessage(null);
     try {
       const res = await api.post('/registrations', { eventId });
@@ -168,6 +177,7 @@ export const EventsList: React.FC = () => {
         // Requires payment
         setPayingRegId(reg.id);
         setPayingAmount(Number(price));
+        setPayingEventTitle(title);
         setPaymentOpen(true);
         fetchData();
       } else {
@@ -179,15 +189,23 @@ export const EventsList: React.FC = () => {
     }
   };
 
-  const handleCancelRegistration = async (registrationId: string) => {
-    if (!window.confirm('Are you sure you want to cancel your registration?')) return;
+  const handleCancelRegistration = (registrationId: string) => {
+    setCancellingRegId(registrationId);
+    setCancelConfirmOpen(true);
+  };
+
+  const executeCancelRegistration = async () => {
+    if (!cancellingRegId) return;
+    setCancelConfirmOpen(false);
     setMessage(null);
     try {
-      await api.put(`/registrations/${registrationId}/cancel`);
+      await api.put(`/registrations/${cancellingRegId}/cancel`);
       setMessage({ type: 'success', text: 'Registration cancelled.' });
       fetchData(page);
     } catch (err: any) {
       setMessage({ type: 'error', text: err.response?.data?.message || 'Failed to cancel registration.' });
+    } finally {
+      setCancellingRegId(null);
     }
   };
 
@@ -345,16 +363,20 @@ export const EventsList: React.FC = () => {
               return (
                 <Grid item xs={12} sm={6} md={4} key={event.id}>
                   <Card sx={{ height: '100%', display: 'flex', flexDirection: 'column', justifyContent: 'space-between' }}>
-                    {event.poster ? (
+                    {event.poster && !brokenPosters.has(event.id) ? (
                       <Box
                         component="img"
                         src={getUploadUrl(event.poster)}
                         alt={event.title}
+                        onError={() =>
+                          setBrokenPosters((prev) => new Set(prev).add(event.id))
+                        }
                         sx={{
                           width: '100%',
                           height: 180,
                           objectFit: 'cover',
-                          borderBottom: '1px solid rgba(255, 255, 255, 0.08)',
+                          borderBottom: '1px solid',
+                          borderColor: 'divider',
                         }}
                       />
                     ) : (
@@ -457,7 +479,12 @@ export const EventsList: React.FC = () => {
                               fullWidth
                               variant="contained"
                               color="secondary"
-                              onClick={() => { setPayingRegId(reg.id); setPayingAmount(Number(event.price)); setPaymentOpen(true); }}
+                              onClick={() => {
+                                setPayingRegId(reg.id);
+                                setPayingAmount(Number(event.price));
+                                setPayingEventTitle(event.title);
+                                setPaymentOpen(true);
+                              }}
                               sx={{ mb: 1 }}
                             >
                               Submit Payment
@@ -478,7 +505,7 @@ export const EventsList: React.FC = () => {
                             fullWidth
                             variant="contained"
                             color={remaining === 0 ? 'warning' : 'primary'}
-                            onClick={() => handleRegister(event.id, event.price)}
+                            onClick={() => handleRegister(event.id, event.price, event.title)}
                           >
                             {remaining === 0 ? 'Join Waitlist' : 'Register Now'}
                           </Button>
@@ -643,9 +670,13 @@ export const EventsList: React.FC = () => {
         open={paymentOpen}
         onClose={() => setPaymentOpen(false)}
         amount={payingAmount}
+        eventTitle={payingEventTitle}
         onSubmit={async (reference) => {
           await api.post(`/registrations/${payingRegId}/submit-reference`, { reference });
-          setMessage({ type: 'success', text: 'Payment reference submitted! Pending organizer verification.' });
+          setMessage({
+            type: 'success',
+            text: 'Reference submitted. Your seat is held until an organiser verifies it.',
+          });
           fetchData(page);
         }}
       />
@@ -661,6 +692,20 @@ export const EventsList: React.FC = () => {
         }}
         severity="error"
         confirmText="Delete"
+      />
+
+      <ConfirmationDialog
+        open={cancelConfirmOpen}
+        title="Cancel Registration"
+        message="Are you sure you want to cancel your registration?"
+        onConfirm={executeCancelRegistration}
+        onCancel={() => {
+          setCancelConfirmOpen(false);
+          setCancellingRegId(null);
+        }}
+        severity="warning"
+        confirmText="Cancel Registration"
+        cancelText="Keep Registration"
       />
     </Box>
   );
