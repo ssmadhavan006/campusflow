@@ -1,5 +1,5 @@
 import React from 'react';
-import { Navigate, Outlet } from 'react-router-dom';
+import { Navigate, Outlet, useLocation } from 'react-router-dom';
 import { useAuth } from '../../context/AuthContext';
 import { CircularProgress, Box } from '@mui/material';
 
@@ -10,6 +10,7 @@ interface ProtectedRouteProps {
 
 export const ProtectedRoute: React.FC<ProtectedRouteProps> = ({ allowedRoles, requireClubOrganizer }) => {
   const { user, loading } = useAuth();
+  const location = useLocation();
 
   if (loading) {
     return (
@@ -26,7 +27,9 @@ export const ProtectedRoute: React.FC<ProtectedRouteProps> = ({ allowedRoles, re
   }
 
   if (!user) {
-    return <Navigate to="/login" replace />;
+    // Preserve where the visitor was headed so a successful login can send them back
+    // there instead of always landing on the role's default dashboard.
+    return <Navigate to="/login" replace state={{ from: location.pathname + location.search }} />;
   }
 
   const isProfileIncomplete =
@@ -37,15 +40,24 @@ export const ProtectedRoute: React.FC<ProtectedRouteProps> = ({ allowedRoles, re
     return <Navigate to="/complete-profile" replace />;
   }
 
+  // Set by PublicOnlyRoute when this location was a login-time bounce-back target
+  // rather than something the visitor deliberately navigated to — see its comment.
+  // That target can belong to whoever was signed in *before* this one (a shared
+  // device, a quick account switch), so a role mismatch here falls back to this
+  // person's own dashboard instead of an alarming "Access Denied" right after they
+  // just successfully signed in. A deliberate visit to a restricted page (no marker)
+  // still gets the real /unauthorized page.
+  const isPostLoginRedirect = Boolean((location.state as { postLoginRedirect?: boolean } | null)?.postLoginRedirect);
+
   if (allowedRoles && !allowedRoles.includes(user.role)) {
-    return <Navigate to="/unauthorized" replace />;
+    return <Navigate to={isPostLoginRedirect ? '/dashboard' : '/unauthorized'} replace />;
   }
 
   if (requireClubOrganizer) {
     const isClubOrganizer = user.clubMembers && user.clubMembers.length > 0;
     const isPrivileged = ['ADMIN', 'FACULTY', 'HOD'].includes(user.role);
     if (!isPrivileged && !(user.role === 'STUDENT' && isClubOrganizer)) {
-      return <Navigate to="/unauthorized" replace />;
+      return <Navigate to={isPostLoginRedirect ? '/dashboard' : '/unauthorized'} replace />;
     }
   }
 

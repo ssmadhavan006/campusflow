@@ -1,5 +1,5 @@
-import React, { useState, useEffect } from 'react';
-import { useNavigate, useLocation, Link } from 'react-router-dom';
+import React, { useState, useEffect, useCallback } from 'react';
+import { useLocation, Link } from 'react-router-dom';
 import { useAuth } from '../../context/AuthContext';
 import { useThemeMode } from '../../context/ThemeModeContext';
 import { useLanguage } from '../../context/LanguageContext';
@@ -8,14 +8,12 @@ import { getSocket } from '../../services/socket';
 import {
   AppBar,
   Box,
-  CssBaseline,
   Divider,
   Drawer,
   IconButton,
   List,
   ListItem,
   ListItemButton,
-  ListItemIcon,
   ListItemText,
   Toolbar,
   Typography,
@@ -23,24 +21,18 @@ import {
   Menu,
   MenuItem,
   Badge,
+  Container,
+  Tooltip,
 } from '@mui/material';
 import {
   Menu as MenuIcon,
-  Event as EventIcon,
-  Dashboard as DashboardIcon,
-  QrCodeScanner as ScannerIcon,
-  Assignment as ODLetterIcon,
-  VerifiedUser as FacultyIcon,
-  SupervisorAccount as AdminIcon,
+  Close as CloseIcon,
   Notifications as NotificationIcon,
   Logout as LogoutIcon,
-  Person as ProfileIcon,
-  Group as ClubIcon,
   LightMode as LightModeIcon,
   DarkMode as DarkModeIcon,
 } from '@mui/icons-material';
-
-const drawerWidth = 260;
+import { colors, navHeights, radii, type as type_ } from '../../theme/tokens';
 
 interface Notification {
   id: string;
@@ -50,69 +42,96 @@ interface Notification {
   createdAt: string;
 }
 
+interface NavLink {
+  /** Stable identity — labels are translated and several sections share one. */
+  key: string;
+  text: string;
+  path: string;
+}
+
+const NOTIFICATIONS_PER_PAGE = 5;
+
+/**
+ * The application shell, built on the template's two-strip navigation:
+ *
+ *   global-nav      — a slim, always-black bar carrying identity and account actions.
+ *   sub-nav-frosted — a parchment strip, frosted over the scrolling content, carrying
+ *                     the section links for whoever is signed in.
+ *
+ * The previous shell used a 260px permanent sidebar. It is replaced because the
+ * template's rhythm depends on content running full width beneath two thin strips —
+ * a fixed sidebar permanently steals a third of a phone-sized viewport, and this is an
+ * app students use on their phones at a venue gate.
+ */
 export const Layout: React.FC<{ children: React.ReactNode }> = ({ children }) => {
   const { user, logout } = useAuth();
   const { mode, toggleTheme } = useThemeMode();
   const { language, setLanguage, t } = useLanguage();
-  const navigate = useNavigate();
   const location = useLocation();
+
   const [mobileOpen, setMobileOpen] = useState(false);
+  const [accountAnchor, setAccountAnchor] = useState<null | HTMLElement>(null);
   const [notifications, setNotifications] = useState<Notification[]>([]);
   const [notiAnchor, setNotiAnchor] = useState<null | HTMLElement>(null);
-
-  const handleDrawerToggle = () => {
-    setMobileOpen(!mobileOpen);
-  };
-
   const [notificationPage, setNotificationPage] = useState(1);
   const [totalNotifications, setTotalNotifications] = useState(0);
+  const [unreadCount, setUnreadCount] = useState(0);
 
-  const fetchNotifications = async (page = 1) => {
+  const fetchNotifications = useCallback(async (page = 1) => {
     try {
-      const res = await api.get(`/users/notifications?page=${page}&limit=5`);
-      if (page === 1) {
-        setNotifications(res.data.data.notifications);
-      } else {
-        setNotifications((prev) => {
-          const existingIds = new Set(prev.map(n => n.id));
-          const newItems = res.data.data.notifications.filter((n: any) => !existingIds.has(n.id));
-          return [...prev, ...newItems];
-        });
-      }
-      setTotalNotifications(res.data.data.total || 0);
+      const res = await api.get(
+        `/users/notifications?page=${page}&limit=${NOTIFICATIONS_PER_PAGE}`
+      );
+      const { notifications: items, total, unread } = res.data.data;
+
+      setNotifications((prev) => {
+        if (page === 1) return items;
+        const seen = new Set(prev.map((n) => n.id));
+        return [...prev, ...items.filter((n: Notification) => !seen.has(n.id))];
+      });
+      setTotalNotifications(total ?? 0);
+      setUnreadCount(unread ?? 0);
       setNotificationPage(page);
     } catch (err) {
       console.error('Failed to fetch notifications', err);
     }
-  };
+  }, []);
 
   useEffect(() => {
-    if (user) {
-      fetchNotifications(1);
+    if (!user) return;
 
-      const socket = getSocket();
-      const handleNewNotification = (notification: Notification) => {
-        setNotifications((prev) => [notification, ...prev]);
-        setTotalNotifications((prev) => prev + 1);
-      };
-      const handleReconnect = () => fetchNotifications(1);
+    fetchNotifications(1);
 
-      socket.on('notification:new', handleNewNotification);
-      socket.on('connect', handleReconnect);
+    const socket = getSocket();
+    const handleNewNotification = (notification: Notification) => {
+      setNotifications((prev) => [notification, ...prev]);
+      setTotalNotifications((prev) => prev + 1);
+      setUnreadCount((prev) => prev + 1);
+    };
+    const handleReconnect = () => fetchNotifications(1);
 
-      return () => {
-        socket.off('notification:new', handleNewNotification);
-        socket.off('connect', handleReconnect);
-      };
-    }
-  }, [user]);
+    socket.on('notification:new', handleNewNotification);
+    socket.on('connect', handleReconnect);
+
+    return () => {
+      socket.off('notification:new', handleNewNotification);
+      socket.off('connect', handleReconnect);
+    };
+  }, [user, fetchNotifications]);
+
+  // Close the mobile tray whenever navigation happens, so a link tap doesn't leave the
+  // menu covering the page it just opened.
+  useEffect(() => {
+    setMobileOpen(false);
+  }, [location.pathname]);
 
   const handleMarkAsRead = async (id: string) => {
+    const target = notifications.find((n) => n.id === id);
+    if (!target || target.read) return;
     try {
       await api.put(`/users/notifications/${id}/read`);
-      setNotifications((prev) =>
-        prev.map((n) => (n.id === id ? { ...n, read: true } : n))
-      );
+      setNotifications((prev) => prev.map((n) => (n.id === id ? { ...n, read: true } : n)));
+      setUnreadCount((prev) => Math.max(0, prev - 1));
     } catch (err) {
       console.error('Failed to mark notification as read', err);
     }
@@ -122,310 +141,428 @@ export const Layout: React.FC<{ children: React.ReactNode }> = ({ children }) =>
     try {
       await api.put('/users/notifications/read-all');
       setNotifications((prev) => prev.map((n) => ({ ...n, read: true })));
+      setUnreadCount(0);
     } catch (err) {
       console.error('Failed to mark all notifications as read', err);
     }
   };
 
-  const unreadCount = notifications.filter((n) => !n.read).length;
+  /**
+   * Section links for the signed-in role. Each carries a stable `key` because several
+   * sections legitimately share the label "Dashboard" — keying on the label alone
+   * collided for admins, who see more than one of them.
+   */
+  const getNavLinks = (): NavLink[] => {
+    const links: NavLink[] = [{ key: 'events', text: t('allEvents'), path: '/events' }];
+    const role = user?.role;
 
-
-  const getNavLinks = () => {
-    const links = [];
-
-    // All authenticated users can see events list
-    links.push({ text: t('allEvents'), path: '/events', icon: <EventIcon /> });
-
-    // Student pages
-    if (user?.role === 'STUDENT' || user?.role === 'ADMIN') {
+    if (role === 'STUDENT' || role === 'ADMIN') {
       links.push(
-        { text: t('dashboard'), path: '/student-dashboard', icon: <DashboardIcon /> },
-        { text: t('registrations'), path: '/student-registrations', icon: <EventIcon /> },
-        { text: t('myODs'), path: '/student-ods', icon: <ODLetterIcon /> }
+        { key: 'student-home', text: t('dashboard'), path: '/student-dashboard' },
+        { key: 'student-registrations', text: t('registrations'), path: '/student-registrations' },
+        { key: 'student-ods', text: t('myODs'), path: '/student-ods' }
       );
     }
 
-    // HOD pages (Approvals)
-    if (user?.role === 'HOD' || user?.role === 'ADMIN') {
-      links.push({ text: t('dashboard'), path: '/faculty-dashboard', icon: <FacultyIcon /> });
-    }
-
-    // Faculty & HOD Event Creation and Event Center pages
-    if (user?.role === 'FACULTY' || user?.role === 'HOD' || user?.role === 'ADMIN') {
+    if (role === 'FACULTY' || role === 'HOD' || role === 'ADMIN') {
       links.push(
-        { text: t('dashboard'), path: '/organizer-dashboard', icon: <DashboardIcon /> },
-        { text: t('createEvent'), path: '/create-event', icon: <EventIcon /> }
+        { key: 'organizer', text: t('organizer'), path: '/organizer-dashboard' },
+        { key: 'create-event', text: t('createEvent'), path: '/create-event' }
       );
     }
 
-    // Scanner Dashboard (Hosts, HODs, Admins, and Student Volunteers)
-    const isVolunteer = user?.clubMembers && user.clubMembers.length > 0;
-    const canScan = ['ADMIN', 'FACULTY', 'HOD'].includes(user?.role || '') || (user?.role === 'STUDENT' && isVolunteer);
+    if (role === 'HOD' || role === 'ADMIN') {
+      links.push({ key: 'approvals', text: t('approvals'), path: '/faculty-dashboard' });
+    }
+
+    const isClubMember = Boolean(user?.clubMembers && user.clubMembers.length > 0);
+    const canScan =
+      ['ADMIN', 'FACULTY', 'HOD'].includes(role || '') || (role === 'STUDENT' && isClubMember);
     if (canScan) {
-      links.push({ text: t('dashboard'), path: '/volunteer-scanner', icon: <ScannerIcon /> });
+      links.push({ key: 'scanner', text: t('scanner'), path: '/volunteer-scanner' });
     }
 
-    if (user?.role === 'ADMIN') {
-      links.push({ text: t('admin'), path: '/admin-dashboard', icon: <AdminIcon /> });
+    if (role === 'ADMIN') {
+      links.push(
+        { key: 'clubs', text: t('clubs'), path: '/clubs' },
+        { key: 'admin', text: t('admin'), path: '/admin-dashboard' }
+      );
     }
-
-    // Departments (represented by Club model)
-    if (user && user.role === 'ADMIN') {
-      links.push({ text: t('clubs'), path: '/clubs', icon: <ClubIcon /> });
-    }
-
-    // Common Profile Link
-    links.push({ text: t('profile'), path: '/profile', icon: <ProfileIcon /> });
 
     return links;
   };
 
   const navLinks = getNavLinks();
+  const isActive = (path: string) => location.pathname.startsWith(path);
+  const activeLink = navLinks.find((l) => isActive(l.path));
 
-  const drawerContent = (
-    <Box sx={{ height: '100%', bgcolor: 'background.paper', display: 'flex', flexDirection: 'column' }}>
-      <Toolbar sx={{ justifyContent: 'center' }}>
-        <Typography
-          variant="h6"
-          noWrap
-          sx={{
-            fontFamily: '"Inter", sans-serif',
-            fontWeight: 600,
-            color: mode === 'dark' ? '#ffffff' : '#1d1d1f',
-            letterSpacing: '-0.02em',
-          }}
-        >
-          CampusFlow
-        </Typography>
-      </Toolbar>
-      <Divider />
-      <Box sx={{ p: 2, display: 'flex', alignItems: 'center', gap: 1.5 }}>
-        <Box
-          sx={{
-            width: 40,
-            height: 40,
-            borderRadius: '50%',
-            bgcolor: 'primary.main',
-            color: 'primary.contrastText',
-            display: 'flex',
-            alignItems: 'center',
-            justifyContent: 'center',
-            fontWeight: 'bold',
-          }}
-        >
-          {user?.name ? user.name.charAt(0).toUpperCase() : '?'}
-        </Box>
-        <Box sx={{ overflow: 'hidden' }}>
-          <Typography variant="subtitle2" noWrap sx={{ fontWeight: 'bold' }}>
-            {user?.name}
-          </Typography>
-          <Typography variant="caption" color="text.secondary" noWrap display="block">
-            {user?.role}
-          </Typography>
-        </Box>
-      </Box>
-      <Divider />
-      <List sx={{ px: 1, flexGrow: 1 }}>
-        {navLinks.map((link) => {
-          const isActive = link.path === '/' 
-            ? location.pathname === '/' 
-            : location.pathname.startsWith(link.path);
-          return (
-            <ListItem key={link.text} disablePadding sx={{ mb: 0.5 }}>
-              <ListItemButton
-                component={Link}
-                to={link.path}
-                sx={{
-                  borderRadius: 1.5,
-                  bgcolor: isActive ? (mode === 'dark' ? 'rgba(255, 255, 255, 0.08)' : 'rgba(0, 0, 0, 0.06)') : 'transparent',
-                  color: isActive ? 'primary.main' : 'text.primary',
-                  '&:hover': {
-                    bgcolor: isActive ? (mode === 'dark' ? 'rgba(255, 255, 255, 0.12)' : 'rgba(0, 0, 0, 0.08)') : (mode === 'dark' ? 'rgba(255, 255, 255, 0.04)' : 'rgba(0, 0, 0, 0.03)'),
-                  },
-                }}
-              >
-                <ListItemIcon
-                  sx={{
-                    color: isActive ? 'primary.main' : 'text.secondary',
-                    minWidth: 40,
-                  }}
-                >
-                  {link.icon}
-                </ListItemIcon>
-                <ListItemText
-                  primary={link.text}
-                  primaryTypographyProps={{ fontSize: '0.9rem', fontWeight: isActive ? 600 : 500 }}
-                />
-              </ListItemButton>
-            </ListItem>
-          );
-        })}
-      </List>
-      <Box sx={{ p: 2 }}>
+  const initials = user?.name ? user.name.charAt(0).toUpperCase() : '?';
+
+  const accountActions = (
+    <>
+      <Tooltip title={language === 'en' ? 'தமிழில் பார்க்க' : 'View in English'}>
         <Button
-          fullWidth
-          variant="outlined"
-          color="secondary"
-          startIcon={<LogoutIcon />}
-          onClick={() => {
-            logout();
-            navigate('/login');
-          }}
+          size="small"
+          onClick={() => setLanguage(language === 'en' ? 'ta' : 'en')}
+          sx={{ color: colors.onDark, minWidth: 0, ...type_.navLink }}
         >
-          {t('logout')}
+          {language === 'en' ? 'EN' : 'தமிழ்'}
         </Button>
-      </Box>
-    </Box>
+      </Tooltip>
+
+      <Tooltip title={mode === 'dark' ? 'Light appearance' : 'Dark appearance'}>
+        <IconButton
+          size="small"
+          onClick={toggleTheme}
+          sx={{ color: colors.onDark }}
+          aria-label={mode === 'dark' ? 'Switch to light mode' : 'Switch to dark mode'}
+        >
+          {mode === 'dark' ? (
+            <LightModeIcon sx={{ fontSize: 18 }} />
+          ) : (
+            <DarkModeIcon sx={{ fontSize: 18 }} />
+          )}
+        </IconButton>
+      </Tooltip>
+
+      <Tooltip title="Notifications">
+        <IconButton
+          size="small"
+          onClick={(e) => setNotiAnchor(e.currentTarget)}
+          sx={{ color: colors.onDark }}
+          aria-label={`Notifications${unreadCount ? `, ${unreadCount} unread` : ''}`}
+        >
+          <Badge
+            badgeContent={unreadCount}
+            color="error"
+            sx={{ '& .MuiBadge-badge': { ...type_.microLegal, height: 15, minWidth: 15 } }}
+          >
+            <NotificationIcon sx={{ fontSize: 18 }} />
+          </Badge>
+        </IconButton>
+      </Tooltip>
+    </>
   );
 
   return (
-    <Box sx={{ display: 'flex', minHeight: '100vh', bgcolor: 'background.default' }}>
-      <CssBaseline />
-      <AppBar
-        position="fixed"
+    <Box sx={{ minHeight: '100vh', bgcolor: 'background.default' }}>
+      {/* ---- global-nav: always black, 44px, identity + account ---- */}
+      <Box
+        component="header"
         sx={{
-          width: { sm: `calc(100% - ${drawerWidth}px)` },
-          ml: { sm: `${drawerWidth}px` },
+          position: 'fixed',
+          top: 0,
+          left: 0,
+          right: 0,
+          zIndex: (theme) => theme.zIndex.appBar + 1,
+          height: navHeights.global,
+          bgcolor: colors.surfaceBlack,
+          color: colors.onDark,
+          display: 'flex',
+          alignItems: 'center',
         }}
       >
-        <Toolbar sx={{ justifyContent: 'space-between' }}>
+        <Container maxWidth="xl" sx={{ display: 'flex', alignItems: 'center', gap: 2 }}>
           <IconButton
-            color="inherit"
-            aria-label="open drawer"
+            size="small"
             edge="start"
-            onClick={handleDrawerToggle}
-            sx={{ mr: 2, display: { sm: 'none' } }}
+            onClick={() => setMobileOpen((open) => !open)}
+            sx={{ color: colors.onDark, display: { md: 'none' } }}
+            aria-label={mobileOpen ? 'Close menu' : 'Open menu'}
           >
-            <MenuIcon />
+            {mobileOpen ? <CloseIcon sx={{ fontSize: 18 }} /> : <MenuIcon sx={{ fontSize: 18 }} />}
           </IconButton>
-          <Typography variant="h6" noWrap component="div" sx={{ fontFamily: '"Inter", sans-serif', fontWeight: 600, letterSpacing: '-0.01em' }}>
-            {navLinks.find((l) => l.path === '/' ? location.pathname === '/' : location.pathname.startsWith(l.path))?.text || t('dashboard')}
+
+          <Typography
+            component={Link}
+            to="/events"
+            sx={{
+              ...type_.captionStrong,
+              color: colors.onDark,
+              textDecoration: 'none',
+              letterSpacing: '-0.02em',
+            }}
+          >
+            CampusFlow
           </Typography>
 
-          <Box sx={{ display: 'flex', alignItems: 'center', gap: 1 }}>
-            <Button
-              color="inherit"
-              onClick={() => setLanguage(language === 'en' ? 'ta' : 'en')}
-              sx={{ fontWeight: 'bold', minWidth: 40, mr: 1 }}
-            >
-              {language === 'en' ? 'EN' : 'தமிழ்'}
-            </Button>
-            <IconButton color="inherit" onClick={toggleTheme} aria-label={mode === 'dark' ? 'Switch to light mode' : 'Switch to dark mode'}>
-              {mode === 'dark' ? <LightModeIcon /> : <DarkModeIcon />}
-            </IconButton>
-            <IconButton color="inherit" onClick={(e) => setNotiAnchor(e.currentTarget)} aria-label="Notifications">
-              <Badge badgeContent={unreadCount} color="error">
-                <NotificationIcon />
-              </Badge>
-            </IconButton>
+          <Box sx={{ flexGrow: 1 }} />
 
-            {/* Notification Menu */}
-            <Menu
-              anchorEl={notiAnchor}
-              open={Boolean(notiAnchor)}
-              onClose={() => setNotiAnchor(null)}
-              PaperProps={{
-                sx: { width: 320, maxHeight: 400, mt: 1.5, bgcolor: 'background.paper' },
+          <Box sx={{ display: 'flex', alignItems: 'center', gap: 0.5 }}>
+            {accountActions}
+            <IconButton
+              size="small"
+              onClick={(e) => setAccountAnchor(e.currentTarget)}
+              aria-label="Account menu"
+              aria-haspopup="menu"
+              aria-expanded={Boolean(accountAnchor)}
+              sx={{ p: 0, ml: 0.5 }}
+            >
+              <Box
+                sx={{
+                  width: 24,
+                  height: 24,
+                  borderRadius: radii.pill,
+                  bgcolor: 'primary.main',
+                  color: colors.onPrimary,
+                  display: 'flex',
+                  alignItems: 'center',
+                  justifyContent: 'center',
+                  ...type_.microLegal,
+                  fontWeight: 600,
+                }}
+              >
+                {initials}
+              </Box>
+            </IconButton>
+          </Box>
+        </Container>
+      </Box>
+
+      {/* ---- account menu: reachable on every viewport, not just the mobile drawer ---- */}
+      <Menu
+        anchorEl={accountAnchor}
+        open={Boolean(accountAnchor)}
+        onClose={() => setAccountAnchor(null)}
+        anchorOrigin={{ vertical: 'bottom', horizontal: 'right' }}
+        transformOrigin={{ vertical: 'top', horizontal: 'right' }}
+        slotProps={{ paper: { sx: { minWidth: 220, mt: 1 } } }}
+      >
+        <Box sx={{ px: 2, py: 1.5 }}>
+          <Typography sx={{ ...type_.bodyStrong }} noWrap>
+            {user?.name}
+          </Typography>
+          <Typography sx={{ ...type_.finePrint }} color="text.secondary" noWrap>
+            {user?.role}
+          </Typography>
+        </Box>
+        <Divider />
+        <MenuItem
+          component={Link}
+          to="/profile"
+          onClick={() => setAccountAnchor(null)}
+        >
+          {t('profile')}
+        </MenuItem>
+        <MenuItem
+          onClick={() => {
+            setAccountAnchor(null);
+            logout();
+          }}
+        >
+          <LogoutIcon sx={{ fontSize: 18, mr: 1 }} />
+          {t('logout')}
+        </MenuItem>
+      </Menu>
+
+      {/* ---- sub-nav-frosted: section links + the section's own name ---- */}
+      <AppBar position="fixed" sx={{ top: navHeights.global }}>
+        <Container maxWidth="xl">
+          <Toolbar disableGutters sx={{ gap: 3 }}>
+            <Typography sx={{ ...type_.tagline, fontSize: 17, whiteSpace: 'nowrap' }}>
+              {activeLink?.text ?? t('dashboard')}
+            </Typography>
+
+            <Box
+              component="nav"
+              sx={{
+                display: { xs: 'none', md: 'flex' },
+                alignItems: 'center',
+                gap: 2.5,
+                flexGrow: 1,
+                overflowX: 'auto',
               }}
             >
-              <Box sx={{ p: 1.5, display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
-                <Typography variant="subtitle2" sx={{ fontWeight: 'bold' }}>
-                  Notifications
+              {navLinks.map((link) => (
+                <Typography
+                  key={link.key}
+                  component={Link}
+                  to={link.path}
+                  sx={{
+                    ...type_.buttonUtility,
+                    whiteSpace: 'nowrap',
+                    textDecoration: 'none',
+                    color: isActive(link.path) ? 'text.primary' : 'text.secondary',
+                    fontWeight: isActive(link.path) ? 600 : 400,
+                    '&:hover': { color: 'text.primary' },
+                  }}
+                >
+                  {link.text}
                 </Typography>
-                {unreadCount > 0 && (
-                  <Button
-                    size="small"
-                    onClick={handleMarkAllAsRead}
-                    sx={{ fontSize: '0.72rem', py: 0 }}
-                  >
-                    Mark all read
-                  </Button>
-                )}
-              </Box>
-              <Divider />
-              {notifications.length === 0 ? (
-                <MenuItem disabled>
-                  <Typography variant="body2" color="text.secondary">
-                    No notifications yet.
-                  </Typography>
-                </MenuItem>
-              ) : (
-                notifications.map((n) => (
-                  <MenuItem
-                    key={n.id}
-                    onClick={() => handleMarkAsRead(n.id)}
-                    sx={{
-                      whiteSpace: 'normal',
-                      bgcolor: n.read ? 'transparent' : (mode === 'dark' ? 'rgba(255, 255, 255, 0.04)' : 'rgba(0, 0, 0, 0.03)'),
-                      py: 1,
-                    }}
-                  >
-                    <Box>
-                      <Typography variant="body2" sx={{ fontWeight: n.read ? 500 : 700 }}>
-                        {n.title}
-                      </Typography>
-                      <Typography variant="caption" color="text.secondary" display="block" sx={{ mt: 0.5 }}>
-                        {n.message}
-                      </Typography>
-                      <Typography variant="caption" color="text.secondary" display="block" sx={{ mt: 0.5, fontSize: '0.7rem' }}>
-                        {new Date(n.createdAt).toLocaleDateString()}
-                      </Typography>
-                    </Box>
-                  </MenuItem>
-                ))
-              )}
-              {notifications.length < totalNotifications && (
-                <>
-                  <Divider />
-                  <Box sx={{ p: 1, display: 'flex', justifyContent: 'center' }}>
-                    <Button
-                      size="small"
-                      onClick={() => fetchNotifications(notificationPage + 1)}
-                      sx={{ fontSize: '0.72rem' }}
-                    >
-                      Load More
-                    </Button>
-                  </Box>
-                </>
-              )}
-            </Menu>
-          </Box>
-        </Toolbar>
+              ))}
+            </Box>
+
+            <Box sx={{ flexGrow: { xs: 1, md: 0 } }} />
+
+            <Button
+              component={Link}
+              to="/profile"
+              size="small"
+              variant={isActive('/profile') ? 'contained' : 'outlined'}
+              sx={{ whiteSpace: 'nowrap' }}
+            >
+              {t('profile')}
+            </Button>
+          </Toolbar>
+        </Container>
       </AppBar>
-      <Box component="nav" sx={{ width: { sm: drawerWidth }, flexShrink: { sm: 0 } }}>
-        <Drawer
-          variant="temporary"
-          open={mobileOpen}
-          onClose={handleDrawerToggle}
-          ModalProps={{ keepMounted: true }}
+
+      {/* ---- mobile tray: the sub-nav's links, moved into a sheet ---- */}
+      <Drawer
+        anchor="left"
+        open={mobileOpen}
+        onClose={() => setMobileOpen(false)}
+        ModalProps={{ keepMounted: true }}
+        sx={{
+          display: { md: 'none' },
+          '& .MuiDrawer-paper': { width: 280, boxSizing: 'border-box' },
+        }}
+      >
+        <Box sx={{ p: 3, display: 'flex', flexDirection: 'column', height: '100%' }}>
+          <Box sx={{ display: 'flex', alignItems: 'center', gap: 1.5, mb: 3 }}>
+            <Box
+              sx={{
+                width: 40,
+                height: 40,
+                borderRadius: radii.pill,
+                bgcolor: 'primary.main',
+                color: colors.onPrimary,
+                display: 'flex',
+                alignItems: 'center',
+                justifyContent: 'center',
+                ...type_.bodyStrong,
+              }}
+            >
+              {initials}
+            </Box>
+            <Box sx={{ overflow: 'hidden' }}>
+              <Typography sx={{ ...type_.bodyStrong }} noWrap>
+                {user?.name}
+              </Typography>
+              <Typography sx={{ ...type_.finePrint }} color="text.secondary" noWrap>
+                {user?.role}
+              </Typography>
+            </Box>
+          </Box>
+
+          <Divider sx={{ mb: 2 }} />
+
+          <List sx={{ flexGrow: 1, p: 0 }}>
+            {navLinks.map((link) => (
+              <ListItem key={link.key} disablePadding>
+                <ListItemButton component={Link} to={link.path} sx={{ px: 1.5, py: 1.25 }}>
+                  <ListItemText
+                    primary={link.text}
+                    primaryTypographyProps={{
+                      ...type_.body,
+                      fontWeight: isActive(link.path) ? 600 : 400,
+                      color: isActive(link.path) ? 'primary.main' : 'text.primary',
+                    }}
+                  />
+                </ListItemButton>
+              </ListItem>
+            ))}
+          </List>
+
+          <Button
+            fullWidth
+            variant="outlined"
+            startIcon={<LogoutIcon />}
+            onClick={() => {
+              setMobileOpen(false);
+              logout();
+            }}
+          >
+            {t('logout')}
+          </Button>
+        </Box>
+      </Drawer>
+
+      {/* ---- notification bell ---- */}
+      <Menu
+        anchorEl={notiAnchor}
+        open={Boolean(notiAnchor)}
+        onClose={() => setNotiAnchor(null)}
+        anchorOrigin={{ vertical: 'bottom', horizontal: 'right' }}
+        transformOrigin={{ vertical: 'top', horizontal: 'right' }}
+        slotProps={{ paper: { sx: { width: 340, maxHeight: 440, mt: 1 } } }}
+      >
+        <Box
           sx={{
-            display: { xs: 'block', sm: 'none' },
-            '& .MuiDrawer-paper': { boxSizing: 'border-box', width: drawerWidth },
+            px: 2,
+            py: 1.5,
+            display: 'flex',
+            justifyContent: 'space-between',
+            alignItems: 'center',
           }}
         >
-          {drawerContent}
-        </Drawer>
-        <Drawer
-          variant="permanent"
-          sx={{
-            display: { xs: 'none', sm: 'block' },
-            '& .MuiDrawer-paper': { boxSizing: 'border-box', width: drawerWidth },
-          }}
-          open
-        >
-          {drawerContent}
-        </Drawer>
-      </Box>
+          <Typography sx={{ ...type_.captionStrong }}>Notifications</Typography>
+          {unreadCount > 0 && (
+            <Button size="small" onClick={handleMarkAllAsRead} sx={{ p: 0, minWidth: 0 }}>
+              Mark all read
+            </Button>
+          )}
+        </Box>
+        <Divider />
+
+        {notifications.length === 0 ? (
+          <Box sx={{ px: 2, py: 3 }}>
+            <Typography sx={{ ...type_.caption }} color="text.secondary">
+              Nothing yet. Registrations, payment decisions and OD letters will appear here.
+            </Typography>
+          </Box>
+        ) : (
+          notifications.map((n) => (
+            <MenuItem
+              key={n.id}
+              onClick={() => handleMarkAsRead(n.id)}
+              sx={{
+                whiteSpace: 'normal',
+                alignItems: 'flex-start',
+                py: 1.5,
+                borderLeft: '2px solid',
+                borderLeftColor: n.read ? 'transparent' : 'primary.main',
+              }}
+            >
+              <Box>
+                <Typography sx={{ ...type_.captionStrong, fontWeight: n.read ? 400 : 600 }}>
+                  {n.title}
+                </Typography>
+                <Typography sx={{ ...type_.caption, mt: 0.5 }} color="text.secondary">
+                  {n.message}
+                </Typography>
+                <Typography sx={{ ...type_.microLegal, mt: 0.75 }} color="text.secondary">
+                  {new Date(n.createdAt).toLocaleString()}
+                </Typography>
+              </Box>
+            </MenuItem>
+          ))
+        )}
+
+        {notifications.length < totalNotifications && (
+          <>
+            <Divider />
+            <Box sx={{ p: 1, display: 'flex', justifyContent: 'center' }}>
+              <Button size="small" onClick={() => fetchNotifications(notificationPage + 1)}>
+                Load more
+              </Button>
+            </Box>
+          </>
+        )}
+      </Menu>
+
+      {/* ---- content ---- */}
       <Box
         component="main"
         sx={{
-          flexGrow: 1,
-          p: 3,
-          width: { sm: `calc(100% - ${drawerWidth}px)` },
-          mt: '64px',
+          pt: `${navHeights.global + navHeights.sub}px`,
+          pb: { xs: 6, md: 10 },
+          minHeight: '100vh',
         }}
       >
-        {children}
+        <Container maxWidth="xl" sx={{ pt: { xs: 3, md: 5 } }}>
+          {children}
+        </Container>
       </Box>
     </Box>
   );

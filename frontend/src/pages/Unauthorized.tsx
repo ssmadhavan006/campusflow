@@ -1,9 +1,11 @@
 import React from 'react';
 import { Box, Typography, Button } from '@mui/material';
 import { useNavigate } from 'react-router-dom';
+import { usePageMeta } from '../hooks/usePageMeta';
 
 export const Unauthorized: React.FC = () => {
   const navigate = useNavigate();
+  usePageMeta({ title: 'Access Denied' });
   return (
     <Box
       display="flex"
