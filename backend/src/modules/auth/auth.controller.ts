@@ -2,6 +2,7 @@ import { Request, Response, NextFunction } from 'express';
 import { AuthService } from './auth.service';
 import { z } from 'zod';
 import { verifyGoogleIdToken } from '../../utils/googleAuth';
+import { wrapError } from '../../utils/errors';
 
 export const RegisterSchema = z.object({
   body: z.object({
@@ -57,7 +58,7 @@ export class AuthController {
         data: { user },
       });
     } catch (error: any) {
-      return res.status(400).json({ status: 'fail', message: error.message });
+      return next(wrapError(error));
     }
   }
 

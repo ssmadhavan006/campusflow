@@ -5,11 +5,27 @@ interface GoogleTokenInfo {
   aud?: string;
 }
 
+const GOOGLE_VERIFY_TIMEOUT_MS = 5000;
+
 export async function verifyGoogleIdToken(token: string): Promise<{ email: string; name: string }> {
   try {
-    const response = await fetch(
-      `https://oauth2.googleapis.com/tokeninfo?id_token=${encodeURIComponent(token)}`
-    );
+    const controller = new AbortController();
+    const timeout = setTimeout(() => controller.abort(), GOOGLE_VERIFY_TIMEOUT_MS);
+
+    let response: Response;
+    try {
+      response = await fetch(
+        `https://oauth2.googleapis.com/tokeninfo?id_token=${encodeURIComponent(token)}`,
+        { signal: controller.signal }
+      );
+    } catch (err: any) {
+      if (err.name === 'AbortError') {
+        throw new Error('Timed out verifying Google token. Please try again.');
+      }
+      throw err;
+    } finally {
+      clearTimeout(timeout);
+    }
 
     if (!response.ok) {
       const errPayload = await response.json().catch(() => ({}));
