@@ -27,7 +27,12 @@ describe('Registration Concurrency Lock Test', () => {
       data: {
         title: 'Concurrency Test Event',
         description: 'Capacity is restricted to 5 seats.',
-        date: new Date(),
+        // registerForEvent() rejects any event whose scheduled start has already
+        // passed — an event dated `new Date()` is technically already "in the past"
+        // by the time the transaction runs, which made every one of the 50 concurrent
+        // registration attempts below fail with "already started" instead of exercising
+        // the seat-locking logic this test exists to cover.
+        date: new Date(Date.now() + 60 * 60 * 1000),
         duration: 60,
         location: 'Main Aud',
         capacity: 5,
