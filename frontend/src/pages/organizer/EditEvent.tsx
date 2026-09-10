@@ -1,6 +1,7 @@
 import React, { useState, useEffect } from 'react';
 import { useNavigate, useParams } from 'react-router-dom';
 import { api, getUploadUrl } from '../../services/api';
+import { usePageMeta } from '../../hooks/usePageMeta';
 import {
   Box,
   Card,
@@ -16,6 +17,7 @@ import {
 } from '@mui/material';
 
 export const EditEvent: React.FC = () => {
+  usePageMeta({ title: 'Edit Event' });
   const { id } = useParams<{ id: string }>();
   const navigate = useNavigate();
   const [loading, setLoading] = useState(false);

@@ -1,6 +1,7 @@
 import React, { useState, useEffect } from 'react';
 import { useNavigate } from 'react-router-dom';
 import { api } from '../../services/api';
+import { usePageMeta } from '../../hooks/usePageMeta';
 import {
   Box,
   Card,
@@ -16,6 +17,7 @@ import {
 } from '@mui/material';
 
 export const CreateEvent: React.FC = () => {
+  usePageMeta({ title: 'Create Event' });
   const navigate = useNavigate();
   const [clubs, setClubs] = useState<{ id: string; name: string }[]>([]);
   const [loading, setLoading] = useState(false);

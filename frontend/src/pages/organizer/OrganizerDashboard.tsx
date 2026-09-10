@@ -1,6 +1,7 @@
 import React, { useState, useEffect } from 'react';
 import { api } from '../../services/api';
 import { getSocket } from '../../services/socket';
+import { usePageMeta } from '../../hooks/usePageMeta';
 import { Link } from 'react-router-dom';
 import {
   Box,
@@ -61,6 +62,7 @@ interface Event {
 }
 
 export const OrganizerDashboard: React.FC = () => {
+  usePageMeta({ title: 'Organizer Dashboard' });
   const [events, setEvents] = useState<Event[]>([]);
   const [loading, setLoading] = useState(true);
 
