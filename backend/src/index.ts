@@ -1,13 +1,20 @@
 import app from './app';
 import { env } from './config/env';
 import { prisma } from './config/db';
+import { initSocket } from './realtime/socket';
+import { startScheduledJobs, stopScheduledJobs } from './jobs/scheduler';
 
 const server = app.listen(env.PORT, () => {
   console.log(`[SERVER] CampusFlow backend running on port ${env.PORT}`);
 });
 
+initSocket(server);
+
+startScheduledJobs();
+
 const shutdown = async (signal: string) => {
   console.log(`[SERVER] ${signal} received. Shutting down gracefully...`);
+  stopScheduledJobs();
   server.close(async () => {
     console.log('[SERVER] HTTP server closed.');
     try {

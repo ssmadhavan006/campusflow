@@ -1,17 +1,14 @@
 import { Request, Response, NextFunction } from 'express';
-
-export interface AppError extends Error {
-  status?: number;
-  code?: string;
-}
+import { AppError } from '../utils/errors';
 
 export const errorHandler = (
-  err: AppError,
+  err: AppError | Error,
   req: Request,
   res: Response,
   next: NextFunction
 ) => {
-  const status = err.status || 500;
+  const status = err instanceof AppError ? err.statusCode : 500;
+  const code = err instanceof AppError ? err.code : undefined;
   const message = err.message || 'Internal Server Error';
 
   console.error(`[ERROR] ${req.method} ${req.url} :`, err);
@@ -19,7 +16,7 @@ export const errorHandler = (
   res.status(status).json({
     status: 'error',
     message,
-    code: err.code,
+    code,
     ...(process.env.NODE_ENV === 'development' ? { stack: err.stack } : {}),
   });
 };

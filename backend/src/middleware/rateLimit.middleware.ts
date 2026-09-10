@@ -5,6 +5,10 @@ interface RateLimitInfo {
   resetTime: number;
 }
 
+// In-process Map: correct for a single backend instance only. Behind a load balancer with
+// multiple replicas, each instance tracks its own counts, so the effective limit becomes
+// `max * instanceCount`. Move this to a shared store (e.g. Redis) before scaling horizontally
+// (see AUDIT_REPORT.md ISSUE-019).
 const limiterStore = new Map<string, RateLimitInfo>();
 
 // Periodic cleanup of stale entries every 5 minutes
@@ -20,6 +24,11 @@ setInterval(() => {
 
 const getClientIp = (req: Request): string => {
   return req.ip || req.socket?.remoteAddress || 'unknown-ip';
+};
+
+/** Test-only: clears all rate limiter state so tests don't inherit counts across cases/files. */
+export const __resetRateLimiterStoreForTests = (): void => {
+  limiterStore.clear();
 };
 
 export const rateLimiter = (options: { windowMs: number; max: number; message: string; skipTestEnv?: boolean }) => {

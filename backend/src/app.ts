@@ -19,6 +19,10 @@ import { authenticate, authenticateStatic } from './middleware/auth.middleware';
 
 const app = express();
 
+// Trusts exactly one hop (the nginx reverse proxy in front of this service — see
+// frontend/nginx.conf, which sets X-Forwarded-For to $proxy_add_x_forwarded_for so the
+// client cannot spoof it). Only correct if nginx (or an equivalent single proxy) is the
+// sole hop between clients and this server; re-check if the deployment topology changes.
 app.set('trust proxy', 1);
 
 app.use(helmet({
@@ -35,7 +39,16 @@ app.use(cors({
   },
   credentials: true,
 }));
-app.use(express.json({ limit: '10mb' }));
+// Event create/update requests carry a base64-encoded poster image in the JSON body and need a
+// much larger limit than the rest of the API, which only ever exchanges small JSON payloads.
+// Scoping the 10mb limit to just those two routes keeps every other endpoint's worst-case body
+// buffering small (see AUDIT_REPORT.md ISSUE-022).
+const defaultJsonParser = express.json({ limit: '256kb' });
+const eventPosterJsonParser = express.json({ limit: '10mb' });
+app.use((req, res, next) => {
+  const isEventPosterRoute = /^\/api\/events\/?[^/]*$/.test(req.path) && (req.method === 'POST' || req.method === 'PUT');
+  return isEventPosterRoute ? eventPosterJsonParser(req, res, next) : defaultJsonParser(req, res, next);
+});
 app.use(cookieParser());
 
 app.use('/uploads', authenticateStatic, express.static(path.resolve(env.UPLOAD_DIR)));

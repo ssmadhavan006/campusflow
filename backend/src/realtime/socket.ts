@@ -7,6 +7,9 @@ const uuidRegex = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}
 
 let io: SocketIOServer | null = null;
 
+// In-process Map: same single-instance caveat as rateLimit.middleware.ts's limiterStore — this
+// cap becomes `MAX_CONNECTIONS_PER_IP * instanceCount` once this backend runs as multiple
+// replicas (see AUDIT_REPORT.md ISSUE-019).
 const ipConnectionCount = new Map<string, number>();
 const MAX_CONNECTIONS_PER_IP = 10;
 
