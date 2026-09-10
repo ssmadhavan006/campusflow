@@ -1,5 +1,7 @@
-import React, { useState, useEffect } from 'react';
+import React, { useState, useEffect, useRef, useCallback } from 'react';
+import axios from 'axios';
 import { api } from '../../services/api';
+import { usePageMeta } from '../../hooks/usePageMeta';
 import { Html5QrcodeScanner } from 'html5-qrcode';
 import {
   Box,
@@ -9,313 +11,320 @@ import {
   Button,
   Alert,
   CircularProgress,
+  Divider,
+  Chip,
   useTheme,
 } from '@mui/material';
 import {
   CheckCircle as SuccessIcon,
   Error as ErrorIcon,
+  WifiOff as OfflineIcon,
 } from '@mui/icons-material';
+import { radii, type as type_ } from '../../theme/tokens';
+
+interface ScannedStudent {
+  name: string;
+  rollNumber: string | null;
+  department: string | null;
+}
+
+interface ScanResult {
+  scannedAt: string;
+  registration: { student: ScannedStudent };
+}
+
+interface LogEntry {
+  id: string;
+  at: Date;
+  ok: boolean;
+  label: string;
+  detail: string;
+}
+
+/**
+ * How long a verdict stays on screen before the camera resumes.
+ *
+ * A gate has a queue behind it. Requiring a tap between every student turns the
+ * volunteer into the bottleneck, so a successful scan clears itself and the camera
+ * comes back on its own. Failures hold longer — those are the ones a volunteer has to
+ * read and act on.
+ */
+const RESUME_AFTER_SUCCESS_MS = 2200;
+const RESUME_AFTER_ERROR_MS = 5000;
 
 export const VolunteerScanner: React.FC = () => {
-  const [scanResult, setScanResult] = useState<any | null>(null);
+  usePageMeta({ title: 'Gate Scanner' });
+  const theme = useTheme();
+  const isDark = theme.palette.mode === 'dark';
+
+  const [scanResult, setScanResult] = useState<ScanResult | null>(null);
   const [scanError, setScanError] = useState<string | null>(null);
   const [loading, setLoading] = useState(false);
   const [scannerActive, setScannerActive] = useState(true);
-  const [scanCount, setScanCount] = useState(0);
-  const theme = useTheme();
-  const isDarkMode = theme.palette.mode === 'dark';
-  const primaryColor = theme.palette.primary.main;
-  const scannerStyles = React.useMemo(() => ({
-    readerBorder: 'none !important',
-    readerBg: 'transparent !important',
-    readerColor: isDarkMode ? '#ffffff' : '#1d1d1f',
-    buttonBg: primaryColor,
-    buttonText: '#ffffff',
-    selectBg: isDarkMode ? '#1e293b' : '#ffffff',
-    selectColor: isDarkMode ? '#ffffff' : '#1d1d1f',
-    scanRegionBorder: isDarkMode ? 'rgba(255, 255, 255, 0.12)' : '#e0e0e0',
-    scanRegionBg: isDarkMode ? 'rgba(255, 255, 255, 0.05)' : '#f5f5f7',
-  }), [isDarkMode, primaryColor]);
+  const [log, setLog] = useState<LogEntry[]>([]);
+  const [online, setOnline] = useState(navigator.onLine);
+
+  const resumeTimer = useRef<ReturnType<typeof setTimeout>>();
+  // The scanner library calls back on every decoded frame. Without this guard a single
+  // ticket held in front of the lens posts several times before state updates land,
+  // and the student sees a spurious "duplicate scan" error for their own check-in.
+  const inFlight = useRef(false);
+  const lastToken = useRef<string | null>(null);
+
+  const successCount = log.filter((e) => e.ok).length;
 
   useEffect(() => {
-    let scanner: Html5QrcodeScanner | null = null;
-
-    if (scannerActive) {
-      scanner = new Html5QrcodeScanner(
-        'reader',
-        {
-          fps: 10,
-          qrbox: { width: 250, height: 250 },
-          rememberLastUsedCamera: true,
-        },
-        false
-      );
-
-      const onScanSuccess = async (decodedText: string) => {
-        setScannerActive(false);
-        setLoading(true);
-        setScanError(null);
-        setScanResult(null);
-
-        try {
-          const res = await api.post('/attendance/scan', { qrToken: decodedText });
-          setScanResult(res.data.data.attendance);
-          setScanCount((prev) => prev + 1);
-        } catch (err: any) {
-          setScanError(err.response?.data?.message || 'Attendance verification failed.');
-        } finally {
-          setLoading(false);
-        }
-      };
-
-      const onScanFailure = () => {
-        // Ignore normal scanning failed ticks
-      };
-
-      scanner.render(onScanSuccess, onScanFailure);
-    }
-
+    const goOnline = () => setOnline(true);
+    const goOffline = () => setOnline(false);
+    window.addEventListener('online', goOnline);
+    window.addEventListener('offline', goOffline);
     return () => {
-      if (scanner) {
-        scanner.clear().catch((err) => console.error('Failed to clear scanner:', err));
-      }
+      window.removeEventListener('online', goOnline);
+      window.removeEventListener('offline', goOffline);
     };
-  }, [scannerActive]);
+  }, []);
 
-  const handleScanNext = () => {
+  const resume = useCallback(() => {
+    clearTimeout(resumeTimer.current);
     setScanResult(null);
     setScanError(null);
+    lastToken.current = null;
     setScannerActive(true);
-  };
+  }, []);
+
+  useEffect(() => {
+    if (!scannerActive) return;
+
+    const scanner = new Html5QrcodeScanner(
+      'reader',
+      { fps: 10, qrbox: { width: 250, height: 250 }, rememberLastUsedCamera: true },
+      false
+    );
+
+    const onScanSuccess = async (decodedText: string) => {
+      if (inFlight.current || decodedText === lastToken.current) return;
+      inFlight.current = true;
+      lastToken.current = decodedText;
+
+      setScannerActive(false);
+      setLoading(true);
+      setScanError(null);
+      setScanResult(null);
+
+      try {
+        const res = await api.post('/attendance/scan', { qrToken: decodedText });
+        const attendance: ScanResult = res.data.data.attendance;
+        const student = attendance.registration.student;
+
+        setScanResult(attendance);
+        setLog((prev) =>
+          [
+            {
+              id: `${Date.now()}`,
+              at: new Date(),
+              ok: true,
+              label: student.name,
+              detail: student.rollNumber || student.department || 'Checked in',
+            },
+            ...prev,
+          ].slice(0, 25)
+        );
+
+        resumeTimer.current = setTimeout(resume, RESUME_AFTER_SUCCESS_MS);
+      } catch (err) {
+        const message =
+          (axios.isAxiosError(err) ? err.response?.data?.message : undefined) ||
+          (!navigator.onLine
+            ? 'No connection. Check-in needs network access — reconnect and scan again.'
+            : 'Check-in failed.');
+
+        setScanError(message);
+        setLog((prev) =>
+          [
+            {
+              id: `${Date.now()}`,
+              at: new Date(),
+              ok: false,
+              label: 'Rejected',
+              detail: message,
+            },
+            ...prev,
+          ].slice(0, 25)
+        );
+
+        resumeTimer.current = setTimeout(resume, RESUME_AFTER_ERROR_MS);
+      } finally {
+        setLoading(false);
+        inFlight.current = false;
+      }
+    };
+
+    scanner.render(onScanSuccess, () => {
+      // Ignore the per-frame "no QR found" ticks — they are not errors.
+    });
+
+    return () => {
+      scanner.clear().catch(() => {
+        // The widget is already gone if the component unmounted mid-render.
+      });
+    };
+  }, [scannerActive, resume]);
+
+  useEffect(() => () => clearTimeout(resumeTimer.current), []);
 
   return (
-    <Box maxWidth={480} mx="auto" textAlign="center" sx={{ py: 4, px: 2 }}>
-      {/* Title */}
-      <Typography variant="h4" sx={{
-        fontFamily: '"SF Pro Display", "Inter", sans-serif',
-        fontWeight: 600,
-        letterSpacing: '-0.02em',
-        color: 'text.primary',
-        mb: 1
-      }}>
-        Attendance Scanner
+    <Box sx={{ maxWidth: 520, mx: 'auto' }}>
+      <Typography component="h1" sx={{ ...type_.displayMd, mb: 1 }}>
+        Gate check-in
       </Typography>
-      <Typography variant="body2" sx={{
-        fontFamily: '"SF Pro Text", "Inter", sans-serif',
-        color: 'text.secondary',
-        mb: 4
-      }}>
-        Session scans: <strong>{scanCount}</strong>
+      <Typography sx={{ ...type_.body, mb: 1 }} color="text.secondary">
+        Point the camera at a student's ticket. Successful scans clear themselves, so you can
+        keep the queue moving.
       </Typography>
 
+      <Box sx={{ display: 'flex', alignItems: 'center', gap: 1, mb: 4 }}>
+        <Chip label={`${successCount} checked in`} variant="outlined" />
+        {!online && (
+          <Chip
+            icon={<OfflineIcon sx={{ fontSize: 15 }} />}
+            label="Offline"
+            color="error"
+            variant="outlined"
+          />
+        )}
+      </Box>
+
+      {!online && (
+        <Alert severity="warning" sx={{ mb: 3 }}>
+          You are offline. Check-in records go straight to the server, so scans will fail until
+          the connection is back — students already scanned are safely recorded.
+        </Alert>
+      )}
+
       {loading && (
-        <Box py={8} display="flex" flexDirection="column" alignItems="center">
-          <CircularProgress size={44} thickness={4} sx={{ color: '#0066cc' }} />
-          <Typography variant="body2" sx={{ mt: 2, fontFamily: '"SF Pro Text", "Inter", sans-serif', color: 'text.primary', fontWeight: 500 }}>
-            Verifying token signature...
+        <Box sx={{ py: 8, display: 'flex', flexDirection: 'column', alignItems: 'center' }}>
+          <CircularProgress size={32} />
+          <Typography sx={{ ...type_.caption, mt: 2 }} color="text.secondary">
+            Verifying ticket…
           </Typography>
         </Box>
       )}
 
       {scanResult && !loading && (
-        <Card sx={{
-          border: '1px solid',
-          borderColor: 'divider',
-          borderRadius: '18px',
-          boxShadow: 'none',
-          bgcolor: 'background.paper',
-          mb: 3,
-          overflow: 'hidden'
-        }}>
-          <CardContent sx={{ py: 4, px: 3 }}>
-            <SuccessIcon sx={{ color: '#0066cc', fontSize: 64, mb: 2 }} />
-            <Typography variant="h6" sx={{ fontFamily: '"SF Pro Display", "Inter", sans-serif', fontWeight: 600, color: 'text.primary', mb: 2 }}>
-              Attendance Verified
-            </Typography>
-            
-            <Box sx={{ textAlign: 'left', mb: 3, bgcolor: 'background.default', p: 2, borderRadius: '11px' }}>
-              <Typography variant="body2" sx={{ mb: 1, color: 'text.primary' }}>
-                <strong>Name:</strong> {scanResult.registration.student.name}
-              </Typography>
-              <Typography variant="body2" sx={{ mb: 1, color: 'text.primary' }}>
-                <strong>Roll Number:</strong> {scanResult.registration.student.rollNumber || 'N/A'}
-              </Typography>
-              <Typography variant="body2" sx={{ mb: 1, color: 'text.primary' }}>
-                <strong>Department:</strong> {scanResult.registration.student.department || 'N/A'}
-              </Typography>
-              <Typography variant="caption" sx={{ color: 'text.secondary', display: 'block', mt: 1.5 }}>
-                Verified at {new Date(scanResult.scannedAt).toLocaleTimeString()}
-              </Typography>
-            </Box>
+        <Card sx={{ mb: 3 }}>
+          <CardContent sx={{ textAlign: 'center', py: 5 }}>
+            <SuccessIcon sx={{ color: 'success.main', fontSize: 56, mb: 2 }} />
 
-            <Button
-              variant="contained"
-              onClick={handleScanNext}
-              fullWidth
-              sx={{
-                bgcolor: '#0066cc',
-                color: '#ffffff',
-                fontFamily: '"SF Pro Text", "Inter", sans-serif',
-                fontWeight: 500,
-                borderRadius: '9999px',
-                py: 1.5,
-                boxShadow: 'none',
-                textTransform: 'none',
-                '&:hover': {
-                  bgcolor: '#0071e3',
-                  boxShadow: 'none',
-                },
-                '&:active': {
-                  transform: 'scale(0.98)'
-                }
-              }}
-            >
-              Scan Next
+            {/* The volunteer's job is to match this name to the face in front of them,
+                so it gets display size — everything else is supporting detail. */}
+            <Typography sx={{ ...type_.displayMd, mb: 0.5 }}>
+              {scanResult.registration.student.name}
+            </Typography>
+            <Typography sx={{ ...type_.lead, fontSize: 21 }} color="text.secondary">
+              {scanResult.registration.student.rollNumber || 'No roll number on file'}
+            </Typography>
+            <Typography sx={{ ...type_.caption, mt: 2 }} color="text.secondary">
+              {scanResult.registration.student.department || 'Department not recorded'} · checked
+              in at {new Date(scanResult.scannedAt).toLocaleTimeString()}
+            </Typography>
+
+            <Button variant="outlined" onClick={resume} sx={{ mt: 3 }}>
+              Scan next now
             </Button>
           </CardContent>
         </Card>
       )}
 
       {scanError && !loading && (
-        <Card sx={{
-          border: '1px solid',
-          borderColor: 'divider',
-          borderRadius: '18px',
-          boxShadow: 'none',
-          bgcolor: 'background.paper',
-          mb: 3
-        }}>
-          <CardContent sx={{ py: 4, px: 3 }}>
-            <ErrorIcon sx={{ color: '#ff3366', fontSize: 64, mb: 2 }} />
-            <Typography variant="h6" sx={{ fontFamily: '"SF Pro Display", "Inter", sans-serif', fontWeight: 600, color: 'text.primary', mb: 2 }}>
-              Verification Failed
-            </Typography>
-            <Alert severity="error" sx={{ mb: 3, borderRadius: '11px', textAlign: 'left' }}>
+        <Card sx={{ mb: 3 }}>
+          <CardContent sx={{ textAlign: 'center', py: 5 }}>
+            <ErrorIcon sx={{ color: 'error.main', fontSize: 56, mb: 2 }} />
+            <Typography sx={{ ...type_.displayMd, mb: 2 }}>Not checked in</Typography>
+            <Alert severity="error" sx={{ textAlign: 'left', mb: 3 }}>
               {scanError}
             </Alert>
-            <Button
-              variant="contained"
-              onClick={handleScanNext}
-              fullWidth
-              sx={{
-                bgcolor: '#ff3366',
-                color: '#ffffff',
-                fontFamily: '"SF Pro Text", "Inter", sans-serif',
-                fontWeight: 500,
-                borderRadius: '9999px',
-                py: 1.5,
-                boxShadow: 'none',
-                textTransform: 'none',
-                '&:hover': {
-                  bgcolor: '#e02454',
-                  boxShadow: 'none',
-                },
-                '&:active': {
-                  transform: 'scale(0.98)'
-                }
-              }}
-            >
-              Retry Scan
+            <Button variant="contained" onClick={resume}>
+              Scan next
             </Button>
           </CardContent>
         </Card>
       )}
 
       {scannerActive && !loading && (
-        <Box sx={{
-          position: 'relative',
-          width: '100%',
-          overflow: 'hidden',
-          borderRadius: '18px',
-          border: '1px solid',
-          borderColor: 'divider',
-          bgcolor: 'background.paper',
-          p: 2
-        }}>
-          <style>{`
-            #reader {
-              border: ${scannerStyles.readerBorder};
-              background-color: ${scannerStyles.readerBg};
-              color: ${scannerStyles.readerColor} !important;
-            }
-            #reader__dashboard_section_csr button, 
-            #reader__dashboard_section_csr a {
-              background-color: ${scannerStyles.buttonBg} !important;
-              color: ${scannerStyles.buttonText} !important;
-              border: none !important;
-              padding: 10px 22px !important;
-              border-radius: 9999px !important;
-              cursor: pointer !important;
-              font-weight: 500 !important;
-              font-family: "SF Pro Text", "Inter", sans-serif !important;
-              margin: 6px !important;
-              transition: all 0.2s ease !important;
-              box-shadow: none !important;
-              text-transform: none !important;
-              text-decoration: none !important;
-              display: inline-block !important;
-            }
-            #reader__dashboard_section_csr button:hover,
-            #reader__dashboard_section_csr a:hover {
-              background-color: ${scannerStyles.buttonBg} !important;
-              transform: scale(0.98) !important;
-            }
-            #reader__dashboard_section_csr select {
-              padding: 10px 14px !important;
-              border-radius: 9999px !important;
-              border: 1px solid ${scannerStyles.scanRegionBorder} !important;
-              background-color: ${scannerStyles.selectBg} !important;
-              color: ${scannerStyles.selectColor} !important;
-              font-family: "SF Pro Text", "Inter", sans-serif !important;
-              outline: none !important;
-              cursor: pointer !important;
-            }
-            #reader__scan_region img {
-              display: none !important;
-            }
-            #reader__scan_region {
-              border: 1px dashed ${scannerStyles.scanRegionBorder} !important;
-              border-radius: 11px !important;
-              background-color: ${scannerStyles.scanRegionBg} !important;
-              padding: 10px !important;
-            }
-            #reader a {
-              color: ${scannerStyles.buttonBg} !important;
-              font-family: "SF Pro Text", "Inter", sans-serif !important;
-              font-size: 14px !important;
-              text-decoration: none !important;
-              cursor: pointer !important;
-            }
-            #reader a:hover {
-              text-decoration: underline !important;
-            }
-            #reader__status_span {
-              color: ${scannerStyles.readerColor} !important;
-            }
-          `}</style>
-          
-          <Box sx={{ position: 'relative', width: '100%', borderRadius: '11px', overflow: 'hidden' }}>
-            <div id="reader" style={{ width: '100%' }}></div>
-            
+        <Box
+          sx={{
+            position: 'relative',
+            width: '100%',
+            overflow: 'hidden',
+            borderRadius: `${radii.lg}px`,
+            border: '1px solid',
+            borderColor: 'divider',
+            p: 2,
+            '& #reader__dashboard_section_csr button': {
+              borderRadius: `${radii.pill}px !important`,
+              border: 'none !important',
+              padding: '8px 15px !important',
+              background: `${theme.palette.primary.main} !important`,
+              color: '#ffffff !important',
+              font: 'inherit !important',
+              fontSize: '14px !important',
+              cursor: 'pointer',
+            },
+            '& #reader select': {
+              borderRadius: `${radii.sm}px`,
+              padding: '6px 8px',
+              background: isDark ? '#2a2a2c' : '#ffffff',
+              color: theme.palette.text.primary,
+              border: `1px solid ${theme.palette.divider}`,
+            },
+            '& #reader__status_span, & #reader__header_message': {
+              ...type_.finePrint,
+              color: `${theme.palette.text.secondary} !important`,
+              border: 'none !important',
+              background: 'transparent !important',
+            },
+            '& #reader a': { color: `${theme.palette.primary.main} !important` },
+          }}
+        >
+          <div id="reader" style={{ width: '100%' }} />
+        </Box>
+      )}
+
+      {log.length > 0 && (
+        <Box sx={{ mt: 5 }}>
+          <Typography sx={{ ...type_.captionStrong, mb: 1.5 }}>This session</Typography>
+          <Divider />
+          {log.map((entry) => (
             <Box
+              key={entry.id}
               sx={{
-                position: 'absolute',
-                left: '10%',
-                right: '10%',
-                height: '2px',
-                bgcolor: '#0066cc',
-                boxShadow: '0 0 6px #0066cc',
-                pointerEvents: 'none',
-                zIndex: 5,
-                animation: 'scanLine 3s infinite linear',
-                '@keyframes scanLine': {
-                  '0%': { top: '15%' },
-                  '50%': { top: '85%' },
-                  '100%': { top: '15%' }
-                }
+                display: 'flex',
+                alignItems: 'baseline',
+                gap: 2,
+                py: 1.25,
+                borderBottom: '1px solid',
+                borderColor: 'divider',
               }}
-            />
-          </Box>
+            >
+              <Typography
+                sx={{ ...type_.microLegal, minWidth: 62 }}
+                color="text.secondary"
+              >
+                {entry.at.toLocaleTimeString()}
+              </Typography>
+              <Box sx={{ flexGrow: 1 }}>
+                <Typography
+                  sx={{ ...type_.captionStrong }}
+                  color={entry.ok ? 'text.primary' : 'error.main'}
+                >
+                  {entry.label}
+                </Typography>
+                <Typography sx={{ ...type_.finePrint }} color="text.secondary">
+                  {entry.detail}
+                </Typography>
+              </Box>
+            </Box>
+          ))}
         </Box>
       )}
     </Box>
