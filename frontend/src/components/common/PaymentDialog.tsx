@@ -10,155 +10,197 @@ import {
   Alert,
   TextField,
   CircularProgress,
+  IconButton,
+  Tooltip,
 } from '@mui/material';
-import { useThemeMode } from '../../context/ThemeModeContext';
+import { ContentCopy as CopyIcon, Check as CheckIcon } from '@mui/icons-material';
+import { radii, type as type_ } from '../../theme/tokens';
 
 interface PaymentDialogProps {
   open: boolean;
   onClose: () => void;
   onSubmit: (reference: string) => Promise<void>;
   amount: number;
+  /** Shown in the dialog so the student knows what they are paying for. */
+  eventTitle?: string;
 }
+
+const env = (import.meta as any).env;
+
+/**
+ * The institution's collection details, supplied at deploy time.
+ *
+ * These are per-deployment, not per-event: a college collects into one account. They
+ * are read from the build environment rather than hardcoded so a real deployment does
+ * not ship someone else's account number — if they are absent the dialog says so
+ * plainly instead of showing a plausible-looking fake.
+ */
+const payment = {
+  upiId: env.VITE_PAYMENT_UPI_ID as string | undefined,
+  payeeName: (env.VITE_PAYMENT_PAYEE_NAME as string | undefined) || 'CampusFlow',
+  bankName: env.VITE_PAYMENT_BANK_NAME as string | undefined,
+  accountNumber: env.VITE_PAYMENT_ACCOUNT_NUMBER as string | undefined,
+  ifsc: env.VITE_PAYMENT_IFSC as string | undefined,
+};
+
+const hasUpi = Boolean(payment.upiId);
+const hasBank = Boolean(payment.bankName && payment.accountNumber && payment.ifsc);
+
+/** A labelled value with a copy button — account numbers should never be retyped. */
+const CopyRow: React.FC<{ label: string; value: string }> = ({ label, value }) => {
+  const [copied, setCopied] = useState(false);
+
+  const copy = async () => {
+    try {
+      await navigator.clipboard.writeText(value);
+      setCopied(true);
+      setTimeout(() => setCopied(false), 1600);
+    } catch {
+      // Clipboard access can be denied; the value is on screen either way.
+    }
+  };
+
+  return (
+    <Box sx={{ display: 'flex', alignItems: 'center', gap: 1, py: 0.75 }}>
+      <Typography sx={{ ...type_.caption, minWidth: 96 }} color="text.secondary">
+        {label}
+      </Typography>
+      <Typography sx={{ ...type_.bodyStrong, flexGrow: 1, wordBreak: 'break-all' }}>
+        {value}
+      </Typography>
+      <Tooltip title={copied ? 'Copied' : `Copy ${label.toLowerCase()}`}>
+        <IconButton size="small" onClick={copy} aria-label={`Copy ${label}`}>
+          {copied ? <CheckIcon sx={{ fontSize: 16 }} /> : <CopyIcon sx={{ fontSize: 16 }} />}
+        </IconButton>
+      </Tooltip>
+    </Box>
+  );
+};
 
 export const PaymentDialog: React.FC<PaymentDialogProps> = ({
   open,
   onClose,
   onSubmit,
   amount,
+  eventTitle,
 }) => {
-  const { mode } = useThemeMode();
-  const [paymentMethod, setPaymentMethod] = useState<'gpay' | 'bank'>('gpay');
   const [paymentRef, setPaymentRef] = useState('');
   const [paymentError, setPaymentError] = useState<string | null>(null);
   const [paymentLoading, setPaymentLoading] = useState(false);
 
-  const handlePaymentSubmit = async () => {
-    if (!paymentRef.trim()) {
-      setPaymentError('Transaction reference is required.');
+  const handleSubmit = async () => {
+    const trimmed = paymentRef.trim();
+    if (trimmed.length < 5) {
+      setPaymentError('Enter the transaction reference from your payment app or bank.');
       return;
     }
     setPaymentError(null);
     setPaymentLoading(true);
     try {
-      await onSubmit(paymentRef);
+      await onSubmit(trimmed);
       setPaymentRef('');
       onClose();
     } catch (err: any) {
-      setPaymentError(err.response?.data?.message || 'Failed to submit payment.');
+      setPaymentError(err.response?.data?.message || 'Could not submit your reference.');
     } finally {
       setPaymentLoading(false);
     }
   };
 
-  const handleSimulate = () => {
-    const randomId = Math.floor(100000 + Math.random() * 900000);
-    const prefix = paymentMethod === 'gpay' ? 'CF-GPAY-' : 'CF-BANK-';
-    setPaymentRef(`${prefix}${randomId}`);
-  };
+  const upiLink = payment.upiId
+    ? `upi://pay?pa=${encodeURIComponent(payment.upiId)}&pn=${encodeURIComponent(
+        payment.payeeName
+      )}&am=${amount.toFixed(2)}&cu=INR`
+    : undefined;
 
   return (
-    <Dialog open={open} onClose={onClose} maxWidth="xs" fullWidth>
-      <DialogTitle sx={{ fontWeight: 'bold' }}>
-        Simulated Payment Gateway
-      </DialogTitle>
+    <Dialog open={open} onClose={paymentLoading ? undefined : onClose} maxWidth="sm" fullWidth>
+      <DialogTitle>Pay and submit your reference</DialogTitle>
+
       <DialogContent>
-        <Typography variant="body2" color="text.secondary" sx={{ mb: 2 }}>
-          Please select a simulated payment method below to complete your registration.
+        <Typography sx={{ ...type_.body, mb: 3 }} color="text.secondary">
+          Pay ₹{amount.toFixed(2)}
+          {eventTitle ? ` for ${eventTitle}` : ''}, then enter the transaction reference below.
+          An organiser verifies it before your seat is confirmed — your registration is held
+          until then.
         </Typography>
 
-        <Box display="flex" gap={1.5} mb={2.5}>
-          <Button
-            variant={paymentMethod === 'gpay' ? 'contained' : 'outlined'}
-            onClick={() => { setPaymentMethod('gpay'); setPaymentRef(''); }}
-            fullWidth
-            size="small"
-          >
-            GPay / UPI
-          </Button>
-          <Button
-            variant={paymentMethod === 'bank' ? 'contained' : 'outlined'}
-            onClick={() => { setPaymentMethod('bank'); setPaymentRef(''); }}
-            fullWidth
-            size="small"
-          >
-            Bank Transfer
-          </Button>
-        </Box>
+        {!hasUpi && !hasBank && (
+          <Alert severity="warning" sx={{ mb: 3 }}>
+            Payment details have not been configured for this deployment. Ask the event
+            organiser how to pay, then enter the reference below.
+          </Alert>
+        )}
 
-        {paymentMethod === 'gpay' ? (
-          <Box sx={{ p: 2, mb: 2.5, bgcolor: mode === 'dark' ? 'rgba(255, 255, 255, 0.02)' : 'rgba(0, 0, 0, 0.02)', borderRadius: 2, border: mode === 'dark' ? '1px dashed #fafafa' : '1px dashed #09090b' }}>
-            <Typography variant="subtitle2" sx={{ fontWeight: 'bold', mb: 1, color: mode === 'dark' ? '#fafafa' : '#09090b' }}>
-              UPI / Google Pay Details
-            </Typography>
-            <Typography variant="body2" sx={{ mb: 0.5 }}>
-              <strong>UPI ID:</strong> pay@campusflow
-            </Typography>
-            <Typography variant="body2" sx={{ mb: 1.5 }}>
-              <strong>Link:</strong> <a href={`upi://pay?pa=pay@campusflow&pn=CampusFlow&am=${amount.toFixed(2)}`} style={{ color: mode === 'dark' ? '#fafafa' : '#09090b', textDecoration: 'underline' }}>Open GPay Link</a>
-            </Typography>
-            <Typography variant="caption" color="text.secondary" display="block">
-              Pay using GPay and copy the transaction ID (UPI Ref No) from your app.
-            </Typography>
-          </Box>
-        ) : (
-          <Box sx={{ p: 2, mb: 2.5, bgcolor: mode === 'dark' ? 'rgba(255, 255, 255, 0.02)' : 'rgba(0, 0, 0, 0.02)', borderRadius: 2, border: mode === 'dark' ? '1px dashed #a1a1aa' : '1px dashed #71717a' }}>
-            <Typography variant="subtitle2" sx={{ fontWeight: 'bold', mb: 1, color: mode === 'dark' ? '#a1a1aa' : '#71717a' }}>
-              Bank Transfer Details
-            </Typography>
-            <Typography variant="body2" sx={{ mb: 0.5 }}>
-              <strong>Bank Name:</strong> CampusFlow Central Bank
-            </Typography>
-            <Typography variant="body2" sx={{ mb: 0.5 }}>
-              <strong>Account No:</strong> 123498761234
-            </Typography>
-            <Typography variant="body2" sx={{ mb: 0.5 }}>
-              <strong>IFSC Code:</strong> CFB0001234
-            </Typography>
-            <Typography variant="body2" sx={{ mb: 1.5 }}>
-              <strong>Holder:</strong> CampusFlow Events Account
-            </Typography>
-            <Typography variant="caption" color="text.secondary" display="block">
-              Transfer via IMPS/NEFT and copy the transaction reference number.
-            </Typography>
+        {hasUpi && (
+          <Box
+            sx={{
+              p: 2.5,
+              mb: 2,
+              borderRadius: `${radii.md}px`,
+              border: '1px solid',
+              borderColor: 'divider',
+            }}
+          >
+            <Typography sx={{ ...type_.captionStrong, mb: 1 }}>UPI</Typography>
+            <CopyRow label="UPI ID" value={payment.upiId!} />
+            {upiLink && (
+              <Button
+                href={upiLink}
+                variant="outlined"
+                size="small"
+                sx={{ mt: 1.5 }}
+                // Opening a upi:// link only works on a device with a UPI app installed.
+                rel="noopener"
+              >
+                Open in a UPI app
+              </Button>
+            )}
           </Box>
         )}
 
-        {paymentError && <Alert severity="error" sx={{ mb: 2 }}>{paymentError}</Alert>}
-
-        <Box sx={{ display: 'flex', gap: 1, alignItems: 'flex-end', mb: 2 }}>
-          <TextField
-            fullWidth
-            label="Transaction Reference"
-            variant="outlined"
-            size="small"
-            required
-            value={paymentRef}
-            onChange={(e) => setPaymentRef(e.target.value)}
-            disabled={paymentLoading}
-            placeholder={paymentMethod === 'gpay' ? 'e.g. UPI Ref No' : 'e.g. Txn Ref No'}
-          />
-          <Button
-            variant="outlined"
-            color="secondary"
-            size="small"
-            onClick={handleSimulate}
-            sx={{ whiteSpace: 'nowrap', height: 40 }}
+        {hasBank && (
+          <Box
+            sx={{
+              p: 2.5,
+              mb: 2,
+              borderRadius: `${radii.md}px`,
+              border: '1px solid',
+              borderColor: 'divider',
+            }}
           >
-            Simulate Reference
-          </Button>
-        </Box>
+            <Typography sx={{ ...type_.captionStrong, mb: 1 }}>Bank transfer</Typography>
+            <CopyRow label="Bank" value={payment.bankName!} />
+            <CopyRow label="Account" value={payment.accountNumber!} />
+            <CopyRow label="IFSC" value={payment.ifsc!} />
+          </Box>
+        )}
+
+        {paymentError && (
+          <Alert severity="error" sx={{ mb: 2 }}>
+            {paymentError}
+          </Alert>
+        )}
+
+        <TextField
+          fullWidth
+          label="Transaction reference"
+          required
+          value={paymentRef}
+          onChange={(e) => setPaymentRef(e.target.value)}
+          disabled={paymentLoading}
+          placeholder="UPI Ref No / bank transaction ID"
+          helperText="Copy this from your payment app or bank statement. It must match the payment you made."
+          sx={{ mt: 1 }}
+        />
       </DialogContent>
+
       <DialogActions>
-        <Button onClick={onClose} disabled={paymentLoading}>
+        <Button onClick={onClose} disabled={paymentLoading} variant="text">
           Cancel
         </Button>
-        <Button
-          onClick={handlePaymentSubmit}
-          variant="contained"
-          color="primary"
-          disabled={paymentLoading}
-        >
-          {paymentLoading ? <CircularProgress size={24} color="inherit" /> : 'Confirm Payment'}
+        <Button onClick={handleSubmit} variant="contained" disabled={paymentLoading}>
+          {paymentLoading ? <CircularProgress size={20} color="inherit" /> : 'Submit reference'}
         </Button>
       </DialogActions>
     </Dialog>
