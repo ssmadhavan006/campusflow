@@ -1,7 +1,18 @@
+/*
+ * Global baseline. Component styling lives in the MUI theme (src/theme/) — this file
+ * only handles what sits outside React's control: the document itself, scrollbars,
+ * and the reduced-motion opt-out.
+ */
+
 :root {
-  font-family: 'Inter', system-ui, Avenir, Helvetica, Arial, sans-serif;
-  line-height: 1.5;
+  font-family: system-ui, -apple-system, BlinkMacSystemFont, 'SF Pro Text', 'Inter',
+    'Segoe UI', Roboto, sans-serif;
+  /* The template runs body copy at 17px with 1.47 leading. */
+  font-size: 17px;
+  line-height: 1.47;
   font-weight: 400;
+  font-synthesis: none;
+  text-rendering: optimizeLegibility;
 }
 
 body {
@@ -11,17 +22,40 @@ body {
   overflow-x: hidden;
 }
 
+/* Slim, neutral scrollbars that read the same in both themes. */
 ::-webkit-scrollbar {
-  width: 6px;
-  height: 6px;
+  width: 8px;
+  height: 8px;
 }
 ::-webkit-scrollbar-track {
-  background: rgba(255, 255, 255, 0.02);
+  background: transparent;
 }
 ::-webkit-scrollbar-thumb {
-  background: rgba(255, 255, 255, 0.1);
-  border-radius: 4px;
+  background: rgba(128, 128, 128, 0.35);
+  border-radius: 9999px;
 }
 ::-webkit-scrollbar-thumb:hover {
-  background: rgba(255, 255, 255, 0.2);
+  background: rgba(128, 128, 128, 0.55);
+}
+
+/* The press micro-interaction and every transition are decoration, not information. */
+@media (prefers-reduced-motion: reduce) {
+  *,
+  *::before,
+  *::after {
+    animation-duration: 0.01ms !important;
+    animation-iteration-count: 1 !important;
+    transition-duration: 0.01ms !important;
+    scroll-behavior: auto !important;
+  }
+}
+
+/* The html5-qrcode widget ships its own chrome; strip it back to the system's
+   surfaces so the scanner does not look like a different application. */
+#reader {
+  border: none !important;
+  background: transparent !important;
+}
+#reader img[alt='Info icon'] {
+  display: none;
 }
