@@ -1,5 +1,5 @@
-import React, { createContext, useContext, useState, useEffect } from 'react';
-import { api, setAccessToken } from '../services/api';
+import React, { createContext, useContext, useState, useEffect, useRef } from 'react';
+import { api, refreshSession, setAccessToken } from '../services/api';
 import { connectSocket, disconnectSocket } from '../services/socket';
 
 export interface User {
@@ -42,13 +42,21 @@ const AuthContext = createContext<AuthContextType | undefined>(undefined);
 export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children }) => {
   const [user, setUser] = useState<User | null>(null);
   const [loading, setLoading] = useState<boolean>(true);
+  // React StrictMode intentionally mounts this effect twice in development. Without this
+  // guard, both mounts would call restoreSession(), and even though refreshSession() now
+  // dedupes the underlying network call, the second mount would still needlessly redo
+  // /auth/me and connectSocket(). One restore attempt per app load is correct.
+  const hasRestoredRef = useRef(false);
 
   useEffect(() => {
+    if (hasRestoredRef.current) {
+      return;
+    }
+    hasRestoredRef.current = true;
+
     const restoreSession = async () => {
       try {
-        const res = await api.post('/auth/refresh');
-        const { accessToken } = res.data.data;
-        setAccessToken(accessToken);
+        await refreshSession();
 
         const userRes = await api.get('/auth/me');
         setUser(userRes.data.data.user);
