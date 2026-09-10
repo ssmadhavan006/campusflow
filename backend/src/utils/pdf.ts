@@ -1,4 +1,5 @@
 import PDFDocument from 'pdfkit';
+import QRCode from 'qrcode';
 
 export interface ODLetterData {
   studentName: string;
@@ -10,7 +11,27 @@ export interface ODLetterData {
   facultyName: string;
   approvalTimestamp: string;
   verificationId: string;
+  /** Public URL a reader can open (or scan) to confirm this letter is genuine. */
+  verificationUrl?: string;
+  /** PNG data-URI of the verification QR, pre-rendered by `renderVerificationQR`. */
+  verificationQrDataUrl?: string;
 }
+
+/**
+ * Renders the verification QR as a PNG data-URI. Kept separate from the PDF builder
+ * because PDFKit's document stream is synchronous once started — the image has to
+ * exist before we begin writing.
+ */
+export const renderVerificationQR = async (verificationUrl: string): Promise<string | undefined> => {
+  try {
+    return await QRCode.toDataURL(verificationUrl, { margin: 0, width: 220 });
+  } catch (err) {
+    // A missing QR must never block issuing the letter — the printed verification ID
+    // remains a working fallback.
+    console.error('[OD_QR_ERROR] Failed to render verification QR:', err);
+    return undefined;
+  }
+};
 
 export const generateODPDFBuffer = (data: ODLetterData): Promise<Buffer> => {
   return new Promise((resolve, reject) => {
@@ -99,11 +120,37 @@ export const generateODPDFBuffer = (data: ODLetterData): Promise<Buffer> => {
 
     doc
       .font('Helvetica-Bold')
+      .fillColor('#212121')
       .text('Unique Verification ID:', 320, signY);
     doc
       .font('Helvetica')
       .fillColor('#d32f2f')
       .text(data.verificationId, 320, signY + 15);
+
+    // Scannable proof: anyone holding the printed letter can verify it without an
+    // account. Falls back to the printed ID + URL if the QR could not be rendered.
+    if (data.verificationQrDataUrl) {
+      try {
+        doc.image(data.verificationQrDataUrl, 320, signY + 34, { width: 84 });
+        doc
+          .font('Helvetica')
+          .fontSize(7)
+          .fillColor('#757575')
+          .text('Scan to verify', 320, signY + 122, { width: 84, align: 'center' });
+      } catch (err) {
+        console.error('[OD_QR_ERROR] Failed to embed verification QR:', err);
+      }
+    }
+
+    if (data.verificationUrl) {
+      doc
+        .font('Helvetica')
+        .fontSize(8)
+        .fillColor('#0d47a1')
+        .text(`Verify at: ${data.verificationUrl}`, 50, signY + 60, { width: 250 });
+    }
+
+    doc.fillColor('#212121').fontSize(10);
 
     const footerY = doc.page.height - 60;
     doc
