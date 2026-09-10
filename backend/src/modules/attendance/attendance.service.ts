@@ -1,7 +1,8 @@
 import { prisma } from '../../config/db';
-import { verifyQRToken } from '../../utils/qr';
+import { verifyQRToken, isWithinScanWindow } from '../../utils/qr';
 import { logAudit } from '../../utils/audit';
 import { Role, RegistrationStatus } from '@prisma/client';
+import { getEventManagementContext } from '../../utils/eventAuthz';
 
 export class AttendanceService {
   static async assignVolunteer(eventId: string, userId: string, assignedById: string) {
@@ -94,6 +95,13 @@ export class AttendanceService {
     const validStates = ['APPROVED', 'REGISTRATION_CLOSED', 'ONGOING', 'COMPLETED'];
     if (!validStates.includes(event.status)) {
       throw new Error(`Cannot record attendance for event with status: ${event.status}`);
+    }
+
+    // Tickets are permanent, but only scannable around the event they belong to.
+    // See utils/qr.ts for why validity is bound to the event clock, not mint time.
+    const window = isWithinScanWindow(event.date, event.duration);
+    if (!window.ok) {
+      throw new Error(window.reason);
     }
 
     const volunteerUser = await prisma.user.findUnique({ where: { id: volunteerId } });
@@ -193,5 +201,44 @@ export class AttendanceService {
     });
 
     return attendanceLogs;
+  }
+
+  static async revokeAttendance(attendanceId: string, userId: string, role: Role) {
+    const attendance = await prisma.attendance.findUnique({
+      where: { id: attendanceId },
+      include: { event: true },
+    });
+    if (!attendance) throw new Error('Attendance record not found.');
+
+    const ctx = await getEventManagementContext(attendance.eventId, attendance.event.clubId, attendance.event.organizerId, userId, role);
+    if (!ctx.canManage) {
+      throw new Error('Not authorized to revoke attendance for this event.');
+    }
+
+    await prisma.attendance.delete({ where: { id: attendanceId } });
+
+    await logAudit(userId, 'ATTENDANCE_REVOKE', 'Attendance', attendanceId, {
+      eventId: attendance.eventId,
+      registrationId: attendance.registrationId,
+    });
+  }
+
+  static async removeVolunteer(eventId: string, targetUserId: string, requesterId: string, role: Role) {
+    const event = await prisma.event.findUnique({ where: { id: eventId } });
+    if (!event) throw new Error('Event not found.');
+
+    const ctx = await getEventManagementContext(eventId, event.clubId, event.organizerId, requesterId, role);
+    if (!ctx.canManage) {
+      throw new Error('Not authorized to remove volunteers for this event.');
+    }
+
+    const volunteer = await prisma.volunteer.findUnique({
+      where: { eventId_userId: { eventId, userId: targetUserId } },
+    });
+    if (!volunteer) throw new Error('Volunteer assignment not found.');
+
+    await prisma.volunteer.delete({ where: { id: volunteer.id } });
+
+    await logAudit(requesterId, 'VOLUNTEER_REMOVE', 'Volunteer', volunteer.id, { eventId, userId: targetUserId });
   }
 }

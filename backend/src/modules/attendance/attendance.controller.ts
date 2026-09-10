@@ -2,6 +2,7 @@ import { Request, Response, NextFunction } from 'express';
 import { AttendanceService } from './attendance.service';
 import { z } from 'zod';
 import { prisma } from '../../config/db';
+import { wrapError } from '../../utils/errors';
 
 export const AssignVolunteerSchema = z.object({
   body: z.object({
@@ -36,7 +37,7 @@ export class AttendanceController {
       const volunteer = await AttendanceService.assignVolunteer(req.params.eventId, targetUserId, req.user!.id);
       return res.status(201).json({ status: 'success', data: { volunteer } });
     } catch (error: any) {
-      return res.status(400).json({ status: 'fail', message: error.message });
+      return next(wrapError(error));
     }
   }
 
@@ -46,7 +47,7 @@ export class AttendanceController {
       const attendance = await AttendanceService.scanAttendance(qrToken, req.user!.id, deviceId);
       return res.status(201).json({ status: 'success', data: { attendance } });
     } catch (error: any) {
-      return res.status(400).json({ status: 'fail', message: error.message });
+      return next(wrapError(error));
     }
   }
 
@@ -55,7 +56,25 @@ export class AttendanceController {
       const logs = await AttendanceService.getAttendanceStats(req.params.eventId, req.user!.id, req.user!.role);
       return res.status(200).json({ status: 'success', data: { attendance: logs } });
     } catch (error: any) {
-      return res.status(400).json({ status: 'fail', message: error.message });
+      return next(wrapError(error));
+    }
+  }
+
+  static async revoke(req: Request, res: Response, next: NextFunction) {
+    try {
+      await AttendanceService.revokeAttendance(req.params.id, req.user!.id, req.user!.role);
+      return res.status(200).json({ status: 'success', message: 'Attendance record revoked.' });
+    } catch (error: any) {
+      return next(wrapError(error));
+    }
+  }
+
+  static async removeVolunteer(req: Request, res: Response, next: NextFunction) {
+    try {
+      await AttendanceService.removeVolunteer(req.params.eventId, req.params.userId, req.user!.id, req.user!.role);
+      return res.status(200).json({ status: 'success', message: 'Volunteer removed.' });
+    } catch (error: any) {
+      return next(wrapError(error));
     }
   }
 }

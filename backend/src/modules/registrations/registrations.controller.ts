@@ -2,10 +2,21 @@ import { Request, Response, NextFunction } from 'express';
 import { RegistrationsService } from './registrations.service';
 import { z } from 'zod';
 import { PaymentStatus } from '@prisma/client';
+import { wrapError } from '../../utils/errors';
 
 export const RegisterForEventSchema = z.object({
   body: z.object({
     eventId: z.string().uuid('Invalid Event ID'),
+  }),
+});
+
+export const SubmitReferenceSchema = z.object({
+  body: z.object({
+    reference: z
+      .string()
+      .trim()
+      .min(5, 'Transaction reference must be at least 5 characters')
+      .max(64, 'Transaction reference is too long'),
   }),
 });
 
@@ -23,7 +34,7 @@ export class RegistrationsController {
       const reg = await RegistrationsService.registerForEvent(eventId, req.user!.id);
       return res.status(201).json({ status: 'success', data: { registration: reg } });
     } catch (error: any) {
-      return res.status(400).json({ status: 'fail', message: error.message });
+      return next(wrapError(error));
     }
   }
 
@@ -32,7 +43,7 @@ export class RegistrationsController {
       const reg = await RegistrationsService.cancelRegistration(req.params.id, req.user!.id, req.user!.role);
       return res.status(200).json({ status: 'success', data: { registration: reg } });
     } catch (error: any) {
-      return res.status(400).json({ status: 'fail', message: error.message });
+      return next(wrapError(error));
     }
   }
 
@@ -41,7 +52,7 @@ export class RegistrationsController {
       const list = await RegistrationsService.getRegistrationsByEvent(req.params.eventId, req.user!.id, req.user!.role);
       return res.status(200).json({ status: 'success', data: { registrations: list } });
     } catch (error: any) {
-      return res.status(400).json({ status: 'fail', message: error.message });
+      return next(wrapError(error));
     }
   }
 
@@ -53,6 +64,19 @@ export class RegistrationsController {
       return res.status(200).json({ status: 'success', data: { registrations: result.registrations, total: result.total, page: result.page } });
     } catch (error: any) {
       return next(error);
+    }
+  }
+
+  static async submitReference(req: Request, res: Response, next: NextFunction) {
+    try {
+      const payment = await RegistrationsService.submitPaymentReference(
+        req.params.id,
+        req.user!.id,
+        req.body.reference
+      );
+      return res.status(200).json({ status: 'success', data: { payment } });
+    } catch (error: any) {
+      return next(wrapError(error));
     }
   }
 
@@ -68,7 +92,7 @@ export class RegistrationsController {
       );
       return res.status(200).json({ status: 'success', data: { registration: reg } });
     } catch (error: any) {
-      return res.status(400).json({ status: 'fail', message: error.message });
+      return next(wrapError(error));
     }
   }
 }
