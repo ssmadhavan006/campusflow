@@ -224,6 +224,7 @@ model ODLetter {
   approvalTimestamp DateTime     @default(now())
   filePath          String
   verificationId    String       @unique
+  revoked           Boolean      @default(false)
   createdAt         DateTime     @default(now())
 
   @@index([eventId])
@@ -289,4 +290,6 @@ model EventAnnouncement {
   event     Event    @relation(fields: [eventId], references: [id], onDelete: Cascade)
   content   String
   createdAt DateTime @default(now())
+
+  @@index([eventId])
 }

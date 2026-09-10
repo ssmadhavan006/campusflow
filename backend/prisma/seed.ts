@@ -39,6 +39,7 @@ async function main() {
   if (env.ADMIN_EMAILS.length === 0) {
     console.warn('[SEED WARNING] ADMIN_EMAILS is not set. No admin user seeded.');
   }
+  let primaryAdmin: { id: string; email: string } | null = null;
   for (const adminEmail of env.ADMIN_EMAILS) {
     const admin = await prisma.user.upsert({
       where: { email: adminEmail },
@@ -57,32 +58,40 @@ async function main() {
     });
 
     console.log('Admin user seeded:', admin.email);
+
+    if (!primaryAdmin) {
+      primaryAdmin = admin;
+    }
   }
 
-  const cseDept = await prisma.club.upsert({
-    where: { name: 'Department of CSE' },
-    update: {},
-    create: {
-      name: 'Department of CSE',
-      description: 'Official Department of Computer Science and Engineering.',
-      createdById: admin.id,
-    },
-  });
+  if (!primaryAdmin) {
+    console.warn('[SEED WARNING] No admin user available; skipping Department of CSE seeding.');
+  } else {
+    const cseDept = await prisma.club.upsert({
+      where: { name: 'Department of CSE' },
+      update: {},
+      create: {
+        name: 'Department of CSE',
+        description: 'Official Department of Computer Science and Engineering.',
+        createdById: primaryAdmin.id,
+      },
+    });
 
-  console.log('Departments seeded:', cseDept.name);
+    console.log('Departments seeded:', cseDept.name);
 
-  // Add Admin as COORDINATOR of Department of CSE
-  await prisma.clubMember.upsert({
-    where: { clubId_userId: { clubId: cseDept.id, userId: admin.id } },
-    update: {},
-    create: {
-      clubId: cseDept.id,
-      userId: admin.id,
-      role: 'COORDINATOR',
-    },
-  });
+    // Add Admin as COORDINATOR of Department of CSE
+    await prisma.clubMember.upsert({
+      where: { clubId_userId: { clubId: cseDept.id, userId: primaryAdmin.id } },
+      update: {},
+      create: {
+        clubId: cseDept.id,
+        userId: primaryAdmin.id,
+        role: 'COORDINATOR',
+      },
+    });
 
-  console.log('Department members assigned.');
+    console.log('Department members assigned.');
+  }
   console.log('Seeding completed successfully!');
 }
 
