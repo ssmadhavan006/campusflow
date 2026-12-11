@@ -1,36 +1,42 @@
 import React, { useState, useEffect, useRef, useCallback } from 'react';
-import axios from 'axios';
+import { Html5Qrcode } from 'html5-qrcode';
 import { api } from '../../services/api';
+import { useAuth } from '../../context/AuthContext';
 import { usePageMeta } from '../../hooks/usePageMeta';
-import { Html5QrcodeScanner } from 'html5-qrcode';
+import { getErrorMessage } from '../../utils/errors';
+import { enqueueScan, listPendingScans, QueuedGateScan, removeScans } from '../../utils/gateQueue';
+import { AttendanceRecord } from '../../types/domain';
+import { radii, type as type_ } from '../../theme/tokens';
 import {
+  Alert,
   Box,
+  Button,
   Card,
   CardContent,
-  Typography,
-  Button,
-  Alert,
+  Chip,
   CircularProgress,
   Divider,
-  Chip,
-  useTheme,
+  FormControl,
+  InputLabel,
+  MenuItem,
+  Select,
+  Tab,
+  Tabs,
+  TextField,
+  Typography,
 } from '@mui/material';
 import {
   CheckCircle as SuccessIcon,
   Error as ErrorIcon,
   WifiOff as OfflineIcon,
 } from '@mui/icons-material';
-import { radii, type as type_ } from '../../theme/tokens';
 
-interface ScannedStudent {
-  name: string;
-  rollNumber: string | null;
-  department: string | null;
-}
-
-interface ScanResult {
-  scannedAt: string;
-  registration: { student: ScannedStudent };
+interface ScannableEvent {
+  id: string;
+  title: string;
+  date: string;
+  location: string;
+  club: { name: string };
 }
 
 interface LogEntry {
@@ -41,40 +47,128 @@ interface LogEntry {
   detail: string;
 }
 
-/**
- * How long a verdict stays on screen before the camera resumes.
- *
- * A gate has a queue behind it. Requiring a tap between every student turns the
- * volunteer into the bottleneck, so a successful scan clears itself and the camera
- * comes back on its own. Failures hold longer — those are the ones a volunteer has to
- * read and act on.
- */
 const RESUME_AFTER_SUCCESS_MS = 2200;
-const RESUME_AFTER_ERROR_MS = 5000;
+const RESUME_AFTER_ERROR_MS = 4500;
+
+function getDeviceId(): string {
+  try {
+    const existing = localStorage.getItem('campusflow_device_id');
+    if (existing) return existing;
+    const generated = typeof crypto !== 'undefined' && crypto.randomUUID
+      ? crypto.randomUUID()
+      : `dev_${Date.now()}`;
+    localStorage.setItem('campusflow_device_id', generated);
+    return generated;
+  } catch {
+    return 'web-scanner';
+  }
+}
 
 export const VolunteerScanner: React.FC = () => {
   usePageMeta({ title: 'Gate Scanner' });
-  const theme = useTheme();
-  const isDark = theme.palette.mode === 'dark';
+  const { user } = useAuth();
 
-  const [scanResult, setScanResult] = useState<ScanResult | null>(null);
+  const [events, setEvents] = useState<ScannableEvent[]>([]);
+  const [selectedEventId, setSelectedEventId] = useState('');
+  const [modeTab, setModeTab] = useState<'camera' | 'manual'>('camera');
+
+  const [cameras, setCameras] = useState<{ id: string; label: string }[]>([]);
+  const [selectedCameraId, setSelectedCameraId] = useState('');
+  const [cameraError, setCameraError] = useState<string | null>(null);
+
+  const [scanResult, setScanResult] = useState<AttendanceRecord | null>(null);
   const [scanError, setScanError] = useState<string | null>(null);
+  const [queuedNotice, setQueuedNotice] = useState<string | null>(null);
   const [loading, setLoading] = useState(false);
   const [scannerActive, setScannerActive] = useState(true);
+
+  const [manualIdentifier, setManualIdentifier] = useState('');
+  const [manualSubmitting, setManualSubmitting] = useState(false);
+
+  const [pendingScans, setPendingScans] = useState<QueuedGateScan[]>([]);
+  const [syncing, setSyncing] = useState(false);
   const [log, setLog] = useState<LogEntry[]>([]);
   const [online, setOnline] = useState(navigator.onLine);
 
   const resumeTimer = useRef<ReturnType<typeof setTimeout>>();
-  // The scanner library calls back on every decoded frame. Without this guard a single
-  // ticket held in front of the lens posts several times before state updates land,
-  // and the student sees a spurious "duplicate scan" error for their own check-in.
   const inFlight = useRef(false);
   const lastToken = useRef<string | null>(null);
-
   const successCount = log.filter((e) => e.ok).length;
 
+  const refreshQueue = useCallback(async () => {
+    if (!user?.id) return;
+    try {
+      const items = await listPendingScans(user.id, selectedEventId || undefined);
+      setPendingScans(items);
+    } catch {
+      setPendingScans([]);
+    }
+  }, [user?.id, selectedEventId]);
+
   useEffect(() => {
-    const goOnline = () => setOnline(true);
+    api
+      .get('/attendance/my-scannable-events')
+      .then((res) => {
+        const list: ScannableEvent[] = res.data.data.events || [];
+        setEvents(list);
+        if (list.length > 0 && !selectedEventId) {
+          setSelectedEventId(list[0].id);
+        }
+      })
+      .catch(() => undefined);
+  }, [selectedEventId]);
+
+  useEffect(() => {
+    refreshQueue();
+  }, [refreshQueue]);
+
+  const syncPendingScans = useCallback(async () => {
+    if (!user?.id || !selectedEventId || !navigator.onLine || syncing) return;
+    const queued = await listPendingScans(user.id, selectedEventId);
+    if (queued.length === 0) return;
+
+    setSyncing(true);
+    try {
+      const res = await api.post('/attendance/scan-batch', {
+        eventId: selectedEventId,
+        scans: queued.map((q) => ({
+          clientScanId: q.clientScanId,
+          qrToken: q.qrToken,
+          scannedAt: q.scannedAt,
+          deviceId: q.deviceId,
+        })),
+      });
+      const results: { clientScanId: string; status: string; reason?: string }[] =
+        res.data.data.results || [];
+      const resolvedIds = results
+        .filter((r) => r.status === 'RECORDED' || r.status === 'ALREADY_SCANNED' || r.status === 'REJECTED')
+        .map((r) => r.clientScanId);
+
+      await removeScans(resolvedIds);
+      await refreshQueue();
+
+      const syncedEntries: LogEntry[] = results.map((r) => ({
+        id: r.clientScanId,
+        at: new Date(),
+        ok: r.status === 'RECORDED' || r.status === 'ALREADY_SCANNED',
+        label: r.status === 'RECORDED' ? 'Synced scan' : r.status === 'ALREADY_SCANNED' ? 'Already recorded' : 'Sync rejected',
+        detail: r.reason || 'Offline queue synced',
+      }));
+      if (syncedEntries.length > 0) {
+        setLog((prev) => [...syncedEntries, ...prev].slice(0, 25));
+      }
+    } catch {
+      // Leave pending scans queued until next sync attempt.
+    } finally {
+      setSyncing(false);
+    }
+  }, [user?.id, selectedEventId, syncing, refreshQueue]);
+
+  useEffect(() => {
+    const goOnline = () => {
+      setOnline(true);
+      syncPendingScans();
+    };
     const goOffline = () => setOnline(false);
     window.addEventListener('online', goOnline);
     window.addEventListener('offline', goOffline);
@@ -82,26 +176,39 @@ export const VolunteerScanner: React.FC = () => {
       window.removeEventListener('online', goOnline);
       window.removeEventListener('offline', goOffline);
     };
-  }, []);
+  }, [syncPendingScans]);
 
   const resume = useCallback(() => {
     clearTimeout(resumeTimer.current);
     setScanResult(null);
     setScanError(null);
+    setQueuedNotice(null);
     lastToken.current = null;
+    inFlight.current = false;
     setScannerActive(true);
   }, []);
 
   useEffect(() => {
-    if (!scannerActive) return;
+    Html5Qrcode.getCameras()
+      .then((list) => {
+        const mapped = list.map((c) => ({ id: c.id, label: c.label || 'Camera' }));
+        setCameras(mapped);
+        if (mapped.length > 0 && !selectedCameraId) {
+          setSelectedCameraId(mapped[0].id);
+        }
+      })
+      .catch(() => {
+        // Fallback to facingMode environment if enumerate fails before permission prompt.
+      });
+  }, [selectedCameraId]);
 
-    const scanner = new Html5QrcodeScanner(
-      'reader',
-      { fps: 10, qrbox: { width: 250, height: 250 }, rememberLastUsedCamera: true },
-      false
-    );
+  useEffect(() => {
+    if (modeTab !== 'camera' || !scannerActive || !selectedEventId) return;
 
-    const onScanSuccess = async (decodedText: string) => {
+    const qr = new Html5Qrcode('reader');
+    let stopped = false;
+
+    const handleDecode = async (decodedText: string) => {
       if (inFlight.current || decodedText === lastToken.current) return;
       inFlight.current = true;
       lastToken.current = decodedText;
@@ -110,12 +217,18 @@ export const VolunteerScanner: React.FC = () => {
       setLoading(true);
       setScanError(null);
       setScanResult(null);
+      setQueuedNotice(null);
 
       try {
-        const res = await api.post('/attendance/scan', { qrToken: decodedText });
-        const attendance: ScanResult = res.data.data.attendance;
+        if (!navigator.onLine) {
+          throw new Error('OFFLINE_SCAN');
+        }
+        const res = await api.post('/attendance/scan', {
+          qrToken: decodedText,
+          deviceId: getDeviceId(),
+        });
+        const attendance: AttendanceRecord = res.data.data.attendance;
         const student = attendance.registration.student;
-
         setScanResult(attendance);
         setLog((prev) =>
           [
@@ -129,65 +242,160 @@ export const VolunteerScanner: React.FC = () => {
             ...prev,
           ].slice(0, 25)
         );
-
         resumeTimer.current = setTimeout(resume, RESUME_AFTER_SUCCESS_MS);
       } catch (err) {
-        const message =
-          (axios.isAxiosError(err) ? err.response?.data?.message : undefined) ||
-          (!navigator.onLine
-            ? 'No connection. Check-in needs network access — reconnect and scan again.'
-            : 'Check-in failed.');
+        const isNetworkDrop =
+          !navigator.onLine || (err instanceof Error && err.message === 'OFFLINE_SCAN');
 
-        setScanError(message);
-        setLog((prev) =>
-          [
-            {
-              id: `${Date.now()}`,
-              at: new Date(),
-              ok: false,
-              label: 'Rejected',
-              detail: message,
-            },
-            ...prev,
-          ].slice(0, 25)
-        );
-
-        resumeTimer.current = setTimeout(resume, RESUME_AFTER_ERROR_MS);
+        if (isNetworkDrop && user?.id && selectedEventId) {
+          const item: QueuedGateScan = {
+            clientScanId:
+              typeof crypto !== 'undefined' && crypto.randomUUID
+                ? crypto.randomUUID()
+                : `scan_${Date.now()}_${Math.random().toString(36).slice(2)}`,
+            eventId: selectedEventId,
+            volunteerId: user.id,
+            qrToken: decodedText,
+            scannedAt: new Date().toISOString(),
+            deviceId: getDeviceId(),
+          };
+          await enqueueScan(item);
+          await refreshQueue();
+          setQueuedNotice('Saved offline. Will sync automatically when connectivity returns.');
+          setLog((prev) =>
+            [
+              {
+                id: item.clientScanId,
+                at: new Date(),
+                ok: true,
+                label: 'Queued offline',
+                detail: 'Pending network sync',
+              },
+              ...prev,
+            ].slice(0, 25)
+          );
+          resumeTimer.current = setTimeout(resume, RESUME_AFTER_SUCCESS_MS);
+        } else {
+          const message = getErrorMessage(err, 'Check-in failed.');
+          setScanError(message);
+          setLog((prev) =>
+            [
+              {
+                id: `${Date.now()}`,
+                at: new Date(),
+                ok: false,
+                label: 'Rejected',
+                detail: message,
+              },
+              ...prev,
+            ].slice(0, 25)
+          );
+          resumeTimer.current = setTimeout(resume, RESUME_AFTER_ERROR_MS);
+        }
       } finally {
         setLoading(false);
         inFlight.current = false;
       }
     };
 
-    scanner.render(onScanSuccess, () => {
-      // Ignore the per-frame "no QR found" ticks — they are not errors.
+    const cameraConfig = selectedCameraId || { facingMode: 'environment' };
+    setCameraError(null);
+    qr.start(
+      cameraConfig,
+      { fps: 10, qrbox: { width: 240, height: 240 } },
+      handleDecode,
+      () => undefined
+    ).catch(() => {
+      if (!stopped) {
+        setCameraError('Unable to start camera. Check browser camera permissions or use Manual Lookup.');
+      }
     });
 
     return () => {
-      scanner.clear().catch(() => {
-        // The widget is already gone if the component unmounted mid-render.
-      });
+      stopped = true;
+      if (qr.isScanning) {
+        qr.stop()
+          .then(() => qr.clear())
+          .catch(() => undefined);
+      }
     };
-  }, [scannerActive, resume]);
+  }, [modeTab, scannerActive, selectedEventId, selectedCameraId, resume, refreshQueue, user?.id]);
 
   useEffect(() => () => clearTimeout(resumeTimer.current), []);
 
+  const handleManualSubmit = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!selectedEventId || !manualIdentifier.trim()) return;
+    setManualSubmitting(true);
+    setScanError(null);
+    setScanResult(null);
+    try {
+      const res = await api.post('/attendance/manual', {
+        eventId: selectedEventId,
+        identifier: manualIdentifier.trim(),
+      });
+      const attendance: AttendanceRecord = res.data.data.attendance;
+      setScanResult(attendance);
+      setManualIdentifier('');
+      setLog((prev) =>
+        [
+          {
+            id: `${Date.now()}`,
+            at: new Date(),
+            ok: true,
+            label: attendance.registration.student.name,
+            detail: 'Checked in via manual lookup',
+          },
+          ...prev,
+        ].slice(0, 25)
+      );
+    } catch (err) {
+      setScanError(getErrorMessage(err, 'Manual check-in failed.'));
+    } finally {
+      setManualSubmitting(false);
+    }
+  };
+
   return (
-    <Box sx={{ maxWidth: 520, mx: 'auto' }}>
+    <Box sx={{ maxWidth: 560, mx: 'auto' }}>
       <Typography component="h1" sx={{ ...type_.displayMd, mb: 1 }}>
         Gate check-in
       </Typography>
-      <Typography sx={{ ...type_.body, mb: 1 }} color="text.secondary">
-        Point the camera at a student's ticket. Successful scans clear themselves, so you can
-        keep the queue moving.
+      <Typography sx={{ ...type_.body, mb: 3 }} color="text.secondary">
+        Select an event, then scan tickets or look up attendees by roll number or email.
       </Typography>
 
-      <Box sx={{ display: 'flex', alignItems: 'center', gap: 1, mb: 4 }}>
+      <FormControl fullWidth size="small" sx={{ mb: 2 }}>
+        <InputLabel>Active Event</InputLabel>
+        <Select
+          value={selectedEventId}
+          label="Active Event"
+          onChange={(e) => setSelectedEventId(e.target.value)}
+        >
+          {events.map((ev) => (
+            <MenuItem key={ev.id} value={ev.id}>
+              {ev.title} · {ev.club.name}
+            </MenuItem>
+          ))}
+        </Select>
+      </FormControl>
+
+      <Box sx={{ display: 'flex', alignItems: 'center', gap: 1, flexWrap: 'wrap', mb: 3 }}>
         <Chip label={`${successCount} checked in`} variant="outlined" />
+        {pendingScans.length > 0 && (
+          <>
+            <Chip label={`${pendingScans.length} queued offline`} color="warning" variant="outlined" />
+            {online && (
+              <Button size="small" variant="outlined" onClick={syncPendingScans} disabled={syncing}>
+                {syncing ? 'Syncing...' : 'Sync now'}
+              </Button>
+            )}
+          </>
+        )}
         {!online && (
           <Chip
             icon={<OfflineIcon sx={{ fontSize: 15 }} />}
-            label="Offline"
+            label="Offline mode"
             color="error"
             variant="outlined"
           />
@@ -196,98 +404,147 @@ export const VolunteerScanner: React.FC = () => {
 
       {!online && (
         <Alert severity="warning" sx={{ mb: 3 }}>
-          You are offline. Check-in records go straight to the server, so scans will fail until
-          the connection is back — students already scanned are safely recorded.
+          Network unavailable. Camera scans will queue locally on this device until connectivity returns.
         </Alert>
       )}
 
-      {loading && (
-        <Box sx={{ py: 8, display: 'flex', flexDirection: 'column', alignItems: 'center' }}>
-          <CircularProgress size={32} />
-          <Typography sx={{ ...type_.caption, mt: 2 }} color="text.secondary">
-            Verifying ticket…
-          </Typography>
-        </Box>
-      )}
+      {events.length === 0 ? (
+        <Alert severity="info">
+          No scannable events are currently assigned or open for check-in.
+        </Alert>
+      ) : (
+        <>
+          <Box sx={{ borderBottom: 1, borderColor: 'divider', mb: 3 }}>
+            <Tabs value={modeTab} onChange={(_, v) => setModeTab(v)}>
+              <Tab value="camera" label="Camera QR Scan" />
+              <Tab value="manual" label="Manual Lookup" />
+            </Tabs>
+          </Box>
 
-      {scanResult && !loading && (
-        <Card sx={{ mb: 3 }}>
-          <CardContent sx={{ textAlign: 'center', py: 5 }}>
-            <SuccessIcon sx={{ color: 'success.main', fontSize: 56, mb: 2 }} />
+          {loading && (
+            <Box sx={{ py: 6, display: 'flex', flexDirection: 'column', alignItems: 'center' }}>
+              <CircularProgress size={32} />
+              <Typography sx={{ ...type_.caption, mt: 2 }} color="text.secondary">
+                Verifying ticket...
+              </Typography>
+            </Box>
+          )}
 
-            {/* The volunteer's job is to match this name to the face in front of them,
-                so it gets display size — everything else is supporting detail. */}
-            <Typography sx={{ ...type_.displayMd, mb: 0.5 }}>
-              {scanResult.registration.student.name}
-            </Typography>
-            <Typography sx={{ ...type_.lead, fontSize: 21 }} color="text.secondary">
-              {scanResult.registration.student.rollNumber || 'No roll number on file'}
-            </Typography>
-            <Typography sx={{ ...type_.caption, mt: 2 }} color="text.secondary">
-              {scanResult.registration.student.department || 'Department not recorded'} · checked
-              in at {new Date(scanResult.scannedAt).toLocaleTimeString()}
-            </Typography>
-
-            <Button variant="outlined" onClick={resume} sx={{ mt: 3 }}>
-              Scan next now
-            </Button>
-          </CardContent>
-        </Card>
-      )}
-
-      {scanError && !loading && (
-        <Card sx={{ mb: 3 }}>
-          <CardContent sx={{ textAlign: 'center', py: 5 }}>
-            <ErrorIcon sx={{ color: 'error.main', fontSize: 56, mb: 2 }} />
-            <Typography sx={{ ...type_.displayMd, mb: 2 }}>Not checked in</Typography>
-            <Alert severity="error" sx={{ textAlign: 'left', mb: 3 }}>
-              {scanError}
+          {queuedNotice && !loading && (
+            <Alert severity="info" sx={{ mb: 3 }}>
+              {queuedNotice}
             </Alert>
-            <Button variant="contained" onClick={resume}>
-              Scan next
-            </Button>
-          </CardContent>
-        </Card>
-      )}
+          )}
 
-      {scannerActive && !loading && (
-        <Box
-          sx={{
-            position: 'relative',
-            width: '100%',
-            overflow: 'hidden',
-            borderRadius: `${radii.lg}px`,
-            border: '1px solid',
-            borderColor: 'divider',
-            p: 2,
-            '& #reader__dashboard_section_csr button': {
-              borderRadius: `${radii.pill}px !important`,
-              border: 'none !important',
-              padding: '8px 15px !important',
-              background: `${theme.palette.primary.main} !important`,
-              color: '#ffffff !important',
-              font: 'inherit !important',
-              fontSize: '14px !important',
-              cursor: 'pointer',
-            },
-            '& #reader select': {
-              borderRadius: `${radii.sm}px`,
-              padding: '6px 8px',
-              background: isDark ? '#2a2a2c' : '#ffffff',
-              color: theme.palette.text.primary,
-              border: `1px solid ${theme.palette.divider}`,
-            },
-            '& #reader__status_span, & #reader__header_message': {
-              ...type_.finePrint,
-              color: `${theme.palette.text.secondary} !important`,
-              border: 'none !important',
-              background: 'transparent !important',
-            },
-            '& #reader a': { color: `${theme.palette.primary.main} !important` },
-          }}
-        >
-          <div id="reader" style={{ width: '100%' }} />
-        </Box>
+          {scanResult && !loading && (
+            <Card sx={{ mb: 3 }}>
+              <CardContent sx={{ textAlign: 'center', py: 4 }}>
+                <SuccessIcon sx={{ color: 'success.main', fontSize: 48, mb: 1.5 }} />
+                <Typography sx={{ ...type_.displayMd, mb: 0.5 }}>
+                  {scanResult.registration.student.name}
+                </Typography>
+                <Typography sx={{ ...type_.lead, fontSize: 20 }} color="text.secondary">
+                  {scanResult.registration.student.rollNumber || 'No roll number'}
+                </Typography>
+                <Typography sx={{ ...type_.caption, mt: 1.5 }} color="text.secondary">
+                  {scanResult.registration.student.department || 'Department not recorded'} ·{' '}
+                  {new Date(scanResult.scannedAt).toLocaleTimeString()}
+                </Typography>
+                {modeTab === 'camera' && (
+                  <Button variant="outlined" onClick={resume} sx={{ mt: 2.5 }}>
+                    Scan next now
+                  </Button>
+                )}
+              </CardContent>
+            </Card>
+          )}
+
+          {scanError && !loading && (
+            <Card sx={{ mb: 3 }}>
+              <CardContent sx={{ textAlign: 'center', py: 4 }}>
+                <ErrorIcon sx={{ color: 'error.main', fontSize: 48, mb: 1.5 }} />
+                <Alert severity="error" sx={{ textAlign: 'left', mb: 2.5 }}>
+                  {scanError}
+                </Alert>
+                {modeTab === 'camera' && (
+                  <Button variant="contained" onClick={resume}>
+                    Scan next
+                  </Button>
+                )}
+              </CardContent>
+            </Card>
+          )}
+
+          {modeTab === 'camera' && scannerActive && !loading && (
+            <Box>
+              {cameras.length > 1 && (
+                <FormControl fullWidth size="small" sx={{ mb: 2 }}>
+                  <InputLabel>Camera</InputLabel>
+                  <Select
+                    value={selectedCameraId}
+                    label="Camera"
+                    onChange={(e) => setSelectedCameraId(e.target.value)}
+                  >
+                    {cameras.map((cam) => (
+                      <MenuItem key={cam.id} value={cam.id}>
+                        {cam.label}
+                      </MenuItem>
+                    ))}
+                  </Select>
+                </FormControl>
+              )}
+
+              {cameraError && (
+                <Alert severity="error" sx={{ mb: 2 }}>
+                  {cameraError}
+                </Alert>
+              )}
+
+              <Box
+                sx={{
+                  width: '100%',
+                  overflow: 'hidden',
+                  borderRadius: `${radii.lg}px`,
+                  border: '1px solid',
+                  borderColor: 'divider',
+                  bgcolor: 'background.paper',
+                  p: 1,
+                }}
+              >
+                <div id="reader" style={{ width: '100%' }} />
+              </Box>
+            </Box>
+          )}
+
+          {modeTab === 'manual' && (
+            <Card>
+              <CardContent>
+                <Typography variant="body2" color="text.secondary" sx={{ mb: 2 }}>
+                  Manual lookup requires an active network connection and checks in active registrants by roll number or email.
+                </Typography>
+                <Box component="form" onSubmit={handleManualSubmit} sx={{ display: 'flex', gap: 1.5 }}>
+                  <TextField
+                    fullWidth
+                    size="small"
+                    label="Student roll number or email"
+                    required
+                    value={manualIdentifier}
+                    onChange={(e) => setManualIdentifier(e.target.value)}
+                    disabled={!online || manualSubmitting}
+                  />
+                  <Button
+                    type="submit"
+                    variant="contained"
+                    disabled={!online || manualSubmitting || !manualIdentifier.trim()}
+                    sx={{ whiteSpace: 'nowrap', flexShrink: 0 }}
+                  >
+                    {manualSubmitting ? <CircularProgress size={18} color="inherit" /> : 'Check in'}
+                  </Button>
+                </Box>
+              </CardContent>
+            </Card>
+          )}
+        </>
       )}
 
       {log.length > 0 && (
@@ -306,17 +563,11 @@ export const VolunteerScanner: React.FC = () => {
                 borderColor: 'divider',
               }}
             >
-              <Typography
-                sx={{ ...type_.microLegal, minWidth: 62 }}
-                color="text.secondary"
-              >
+              <Typography sx={{ ...type_.microLegal, minWidth: 62 }} color="text.secondary">
                 {entry.at.toLocaleTimeString()}
               </Typography>
               <Box sx={{ flexGrow: 1 }}>
-                <Typography
-                  sx={{ ...type_.captionStrong }}
-                  color={entry.ok ? 'text.primary' : 'error.main'}
-                >
+                <Typography sx={{ ...type_.captionStrong }} color={entry.ok ? 'text.primary' : 'error.main'}>
                   {entry.label}
                 </Typography>
                 <Typography sx={{ ...type_.finePrint }} color="text.secondary">
