@@ -15,9 +15,12 @@ import { Role } from '@prisma/client';
 
 const router = Router();
 
+// Public feed must precede /:id so Express never matches "public" as an event ID.
+router.get('/public', generalRateLimiter, EventsController.getPublic);
 router.get('/', authenticate, generalRateLimiter, EventsController.getAll);
 router.get('/:id/analytics', authenticate, generalRateLimiter, EventsController.getAnalytics);
 router.get('/:id/export/:type', authenticate, generalRateLimiter, EventsController.exportCsv);
+router.get('/:id/ics', authenticate, generalRateLimiter, EventsController.exportIcs);
 router.get('/:id/announcements', authenticate, generalRateLimiter, EventsController.getAnnouncements);
 router.post(
   '/:id/announcements',

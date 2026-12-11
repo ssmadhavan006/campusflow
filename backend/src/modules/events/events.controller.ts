@@ -1,8 +1,9 @@
-import { Request, Response, NextFunction } from 'express';
+import { Request, Response } from 'express';
 import { EventsService } from './events.service';
 import { z } from 'zod';
 import { EventStatus } from '@prisma/client';
-import { wrapError } from '../../utils/errors';
+import { asyncHandler, BadRequestError } from '../../utils/errors';
+import { parsePagination } from '../../utils/pagination';
 
 export const CreateEventSchema = z.object({
   body: z.object({
@@ -11,8 +12,14 @@ export const CreateEventSchema = z.object({
     date: z.string().refine((val) => !isNaN(Date.parse(val)), {
       message: 'Invalid Date String',
     }),
+    registrationDeadline: z
+      .string()
+      .refine((val) => !isNaN(Date.parse(val)), { message: 'Invalid Registration Deadline' })
+      .optional()
+      .nullable(),
     duration: z.coerce.number().int().positive('Duration must be positive in minutes'),
     location: z.string().min(2, 'Location details are required'),
+    category: z.string().max(48, 'Category is too long').optional().nullable(),
     capacity: z.coerce.number().int().positive('Capacity must be greater than 0'),
     isPaid: z.boolean(),
     price: z.coerce.number().nonnegative('Price cannot be negative').optional(),
@@ -28,8 +35,14 @@ export const UpdateEventSchema = z.object({
     date: z.string().refine((val) => !isNaN(Date.parse(val)), {
       message: 'Invalid Date String',
     }).optional(),
+    registrationDeadline: z
+      .string()
+      .refine((val) => !isNaN(Date.parse(val)), { message: 'Invalid Registration Deadline' })
+      .optional()
+      .nullable(),
     duration: z.coerce.number().int().positive().optional(),
     location: z.string().min(2).optional(),
+    category: z.string().max(48).optional().nullable(),
     capacity: z.coerce.number().int().positive().optional(),
     isPaid: z.boolean().optional(),
     price: z.coerce.number().nonnegative().optional(),
@@ -58,194 +71,153 @@ export const PostAnnouncementSchema = z.object({
 
 export const ChangeStatusSchema = z.object({
   body: z.object({
-    status: z.enum([
-      'DRAFT',
-      'PENDING_APPROVAL',
-      'APPROVED',
-      'REJECTED',
-      'REGISTRATION_CLOSED',
-      'ONGOING',
-      'COMPLETED',
-      'ATTENDANCE_VERIFIED',
-      'OD_GENERATED'
-    ]),
+    status: z.nativeEnum(EventStatus),
   }),
 });
 
 export class EventsController {
-  static async create(req: Request, res: Response, next: NextFunction) {
-    try {
-      const event = await EventsService.createEvent({
-        ...req.body,
-        date: new Date(req.body.date),
-        organizerId: req.user!.id,
-      });
+  static create = asyncHandler(async (req: Request, res: Response) => {
+    const event = await EventsService.createEvent({
+      ...req.body,
+      date: new Date(req.body.date),
+      registrationDeadline: req.body.registrationDeadline ? new Date(req.body.registrationDeadline) : null,
+      organizerId: req.user!.id,
+    });
 
-      return res.status(201).json({ status: 'success', data: { event } });
-    } catch (error: any) {
-      return next(wrapError(error));
+    return res.status(201).json({ status: 'success', data: { event } });
+  });
+
+  static update = asyncHandler(async (req: Request, res: Response) => {
+    const data = { ...req.body };
+    if (data.date) data.date = new Date(data.date);
+    if (data.registrationDeadline) data.registrationDeadline = new Date(data.registrationDeadline);
+
+    const event = await EventsService.updateEvent(req.params.id, req.user!.id, req.user!.role, data);
+    return res.status(200).json({ status: 'success', data: { event } });
+  });
+
+  static submit = asyncHandler(async (req: Request, res: Response) => {
+    const event = await EventsService.submitForApproval(req.params.id, req.user!.id, req.user!.role);
+    return res.status(200).json({ status: 'success', data: { event } });
+  });
+
+  static approve = asyncHandler(async (req: Request, res: Response) => {
+    const { approved, comments } = req.body;
+    const event = await EventsService.reviewEvent(
+      req.params.id,
+      req.user!.id,
+      req.user!.role,
+      approved,
+      comments
+    );
+    return res.status(200).json({ status: 'success', data: { event } });
+  });
+
+  static addCoHost = asyncHandler(async (req: Request, res: Response) => {
+    const coHost = await EventsService.assignCoHost(
+      req.params.id,
+      req.body.email,
+      req.user!.id,
+      req.user!.role
+    );
+    return res.status(200).json({ status: 'success', data: { coHost } });
+  });
+
+  static changeStatus = asyncHandler(async (req: Request, res: Response) => {
+    const event = await EventsService.updateStatus(
+      req.params.id,
+      req.user!.id,
+      req.user!.role,
+      req.body.status as EventStatus
+    );
+    return res.status(200).json({ status: 'success', data: { event } });
+  });
+
+  static getPublic = asyncHandler(async (_req: Request, res: Response) => {
+    const events = await EventsService.getPublicUpcoming();
+    return res.status(200).json({ status: 'success', data: { events } });
+  });
+
+  static exportIcs = asyncHandler(async (req: Request, res: Response) => {
+    const ics = await EventsService.getEventIcs(req.params.id, req.user!.id, req.user!.role);
+    res.setHeader('Content-Type', 'text/calendar; charset=utf-8');
+    res.setHeader('Content-Disposition', `attachment; filename="event_${req.params.id}.ics"`);
+    return res.status(200).send(ics);
+  });
+
+  static getAll = asyncHandler(async (req: Request, res: Response) => {
+    const { page, limit } = parsePagination(req.query, { defaultLimit: 10, maxLimit: 100 });
+    const rawStatus = typeof req.query.status === 'string' ? req.query.status : undefined;
+    const validStatusSet = new Set<string>(Object.values(EventStatus));
+    const statuses = rawStatus
+      ? (rawStatus
+          .split(',')
+          .map((s) => s.trim())
+          .filter((s) => validStatusSet.has(s)) as EventStatus[])
+      : undefined;
+    const result = await EventsService.getEvents({
+      statuses,
+      clubId: req.query.clubId as string | undefined,
+      role: req.user?.role,
+      userId: req.user?.id,
+      onlyManage: req.query.onlyManage === 'true',
+      page,
+      limit,
+      search: req.query.search as string | undefined,
+      feeType: req.query.feeType as 'FREE' | 'PAID' | undefined,
+      dateFrom: req.query.dateFrom as string | undefined,
+      dateTo: req.query.dateTo as string | undefined,
+      availableOnly: req.query.availableOnly === 'true',
+    });
+
+    return res.status(200).json({
+      status: 'success',
+      data: { events: result.events, total: result.total, page: result.page },
+    });
+  });
+
+  static getOne = asyncHandler(async (req: Request, res: Response) => {
+    const event = await EventsService.getEventById(req.params.id, req.user!.id, req.user!.role);
+    return res.status(200).json({ status: 'success', data: { event } });
+  });
+
+  static delete = asyncHandler(async (req: Request, res: Response) => {
+    await EventsService.deleteEvent(req.params.id, req.user!.id);
+    return res.status(200).json({ status: 'success', message: 'Event successfully removed.' });
+  });
+
+  static getAnalytics = asyncHandler(async (req: Request, res: Response) => {
+    const analytics = await EventsService.getEventAnalytics(req.params.id, req.user!.id, req.user!.role);
+    return res.status(200).json({ status: 'success', data: { analytics } });
+  });
+
+  static exportCsv = asyncHandler(async (req: Request, res: Response) => {
+    const type = req.params.type;
+    if (type !== 'registrations' && type !== 'attendance') {
+      throw new BadRequestError('Export type must be "registrations" or "attendance".');
     }
-  }
+    const csv = await EventsService.exportEventCsv(req.params.id, type, req.user!.id, req.user!.role);
+    res.setHeader('Content-Type', 'text/csv');
+    res.setHeader('Content-Disposition', `attachment; filename=event_${req.params.id}_${type}.csv`);
+    return res.status(200).send(csv);
+  });
 
-  static async update(req: Request, res: Response, next: NextFunction) {
-    try {
-      const data = { ...req.body };
-      if (data.date) data.date = new Date(data.date);
+  static getAnnouncements = asyncHandler(async (req: Request, res: Response) => {
+    const announcements = await EventsService.getAnnouncements(
+      req.params.id,
+      req.user!.id,
+      req.user!.role
+    );
+    return res.status(200).json({ status: 'success', data: { announcements } });
+  });
 
-      const event = await EventsService.updateEvent(
-        req.params.id,
-        req.user!.id,
-        req.user!.role,
-        data
-      );
-
-      return res.status(200).json({ status: 'success', data: { event } });
-    } catch (error: any) {
-      return next(wrapError(error));
-    }
-  }
-
-  static async submit(req: Request, res: Response, next: NextFunction) {
-    try {
-      const event = await EventsService.submitForApproval(req.params.id, req.user!.id);
-      return res.status(200).json({ status: 'success', data: { event } });
-    } catch (error: any) {
-      return next(wrapError(error));
-    }
-  }
-
-  static async approve(req: Request, res: Response, next: NextFunction) {
-    try {
-      const { approved, comments } = req.body;
-      const event = await EventsService.reviewEvent(req.params.id, req.user!.id, approved, comments);
-      return res.status(200).json({ status: 'success', data: { event } });
-    } catch (error: any) {
-      return next(wrapError(error));
-    }
-  }
-
-  static async addCoHost(req: Request, res: Response, next: NextFunction) {
-    try {
-      const { email } = req.body;
-      const coHost = await EventsService.assignCoHost(
-        req.params.id,
-        email,
-        req.user!.id,
-        req.user!.role
-      );
-      return res.status(200).json({ status: 'success', data: { coHost } });
-    } catch (error: any) {
-      return next(wrapError(error));
-    }
-  }
-
-  static async changeStatus(req: Request, res: Response, next: NextFunction) {
-    try {
-      const { status } = req.body;
-      const event = await EventsService.updateStatus(
-        req.params.id,
-        req.user!.id,
-        req.user!.role,
-        status as EventStatus
-      );
-      return res.status(200).json({ status: 'success', data: { event } });
-    } catch (error: any) {
-      return next(wrapError(error));
-    }
-  }
-
-  static async getAll(req: Request, res: Response, next: NextFunction) {
-    try {
-      const status = req.query.status as EventStatus | undefined;
-      const clubId = req.query.clubId as string | undefined;
-      const onlyManage = req.query.onlyManage === 'true';
-      const page = req.query.page ? parseInt(req.query.page as string, 10) : undefined;
-      const limit = req.query.limit ? parseInt(req.query.limit as string, 10) : undefined;
-      const search = req.query.search as string | undefined;
-      const feeType = req.query.feeType as 'FREE' | 'PAID' | undefined;
-      const dateFrom = req.query.dateFrom as string | undefined;
-      const dateTo = req.query.dateTo as string | undefined;
-      const availableOnly = req.query.availableOnly === 'true';
-
-      const result = await EventsService.getEvents({
-        status,
-        clubId,
-        role: req.user?.role,
-        userId: req.user?.id,
-        onlyManage,
-        page,
-        limit,
-        search,
-        feeType,
-        dateFrom,
-        dateTo,
-        availableOnly,
-      });
-
-      return res.status(200).json({ status: 'success', data: { events: result.events, total: result.total, page: result.page } });
-    } catch (error: any) {
-      return next(error);
-    }
-  }
-
-  static async getOne(req: Request, res: Response, next: NextFunction) {
-    try {
-      const event = await EventsService.getEventById(req.params.id, req.user!.id, req.user!.role);
-      return res.status(200).json({ status: 'success', data: { event } });
-    } catch (error: any) {
-      return next(wrapError(error));
-    }
-  }
-
-  static async delete(req: Request, res: Response, next: NextFunction) {
-    try {
-      await EventsService.deleteEvent(req.params.id, req.user!.id);
-      return res.status(200).json({ status: 'success', message: 'Event successfully removed.' });
-    } catch (error: any) {
-      return next(wrapError(error));
-    }
-  }
-
-  static async getAnalytics(req: Request, res: Response, next: NextFunction) {
-    try {
-      const analytics = await EventsService.getEventAnalytics(req.params.id, req.user!.id, req.user!.role);
-      return res.status(200).json({ status: 'success', data: { analytics } });
-    } catch (error: any) {
-      return next(wrapError(error));
-    }
-  }
-
-  static async exportCsv(req: Request, res: Response, next: NextFunction) {
-    try {
-      const type = req.params.type;
-      if (type !== 'registrations' && type !== 'attendance') {
-        return res.status(400).json({ status: 'fail', message: 'Export type must be "registrations" or "attendance".' });
-      }
-      const csv = await EventsService.exportEventCsv(req.params.id, type, req.user!.id, req.user!.role);
-      res.setHeader('Content-Type', 'text/csv');
-      res.setHeader('Content-Disposition', `attachment; filename=event_${req.params.id}_${type}.csv`);
-      return res.status(200).send(csv);
-    } catch (error: any) {
-      return next(wrapError(error));
-    }
-  }
-
-  static async getAnnouncements(req: Request, res: Response, next: NextFunction) {
-    try {
-      const announcements = await EventsService.getAnnouncements(req.params.id);
-      return res.status(200).json({ status: 'success', data: { announcements } });
-    } catch (error: any) {
-      return next(wrapError(error));
-    }
-  }
-
-  static async postAnnouncement(req: Request, res: Response, next: NextFunction) {
-    try {
-      const { content } = req.body;
-      const announcement = await EventsService.postAnnouncement(req.params.id, content, req.user!.id, req.user!.role);
-      return res.status(201).json({ status: 'success', data: { announcement } });
-    } catch (error: any) {
-      return next(wrapError(error));
-    }
-  }
+  static postAnnouncement = asyncHandler(async (req: Request, res: Response) => {
+    const announcement = await EventsService.postAnnouncement(
+      req.params.id,
+      req.body.content,
+      req.user!.id,
+      req.user!.role
+    );
+    return res.status(201).json({ status: 'success', data: { announcement } });
+  });
 }

@@ -24,7 +24,6 @@ router.get('/me', authenticate, authorize([Role.STUDENT, Role.ADMIN]), generalRa
 router.get(
   '/event/:eventId',
   authenticate,
-  authorize([Role.STUDENT, Role.FACULTY, Role.ADMIN]),
   generalRateLimiter,
   RegistrationsController.getByEvent
 );

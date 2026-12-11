@@ -1,7 +1,8 @@
-import { Request, Response, NextFunction } from 'express';
+import { Request, Response } from 'express';
 import { UsersService } from './users.service';
 import { z } from 'zod';
-import { wrapError } from '../../utils/errors';
+import { asyncHandler } from '../../utils/errors';
+import { parsePagination } from '../../utils/pagination';
 
 export const UpdateProfileSchema = z.object({
   body: z.object({
@@ -10,49 +11,29 @@ export const UpdateProfileSchema = z.object({
     department: z.string().optional(),
     class: z.string().optional(),
     section: z.string().optional(),
+    emailNotificationsEnabled: z.boolean().optional(),
   }),
 });
 
 export class UsersController {
-  static async update(req: Request, res: Response, next: NextFunction) {
-    try {
-      const user = await UsersService.updateProfile(req.user!.id, req.body);
-      return res.status(200).json({ status: 'success', data: { user } });
-    } catch (error: any) {
-      return next(wrapError(error));
-    }
-  }
+  static update = asyncHandler(async (req: Request, res: Response) => {
+    const user = await UsersService.updateProfile(req.user!.id, req.body);
+    return res.status(200).json({ status: 'success', data: { user } });
+  });
 
-  static async getNotifications(req: Request, res: Response, next: NextFunction) {
-    try {
-      const page = req.query.page ? parseInt(req.query.page as string, 10) : 1;
-      const limit = req.query.limit ? parseInt(req.query.limit as string, 10) : 5;
-      const result = await UsersService.getNotifications(
-        req.user!.id,
-        Number.isNaN(page) ? 1 : page,
-        Number.isNaN(limit) ? 5 : limit
-      );
-      return res.status(200).json({ status: 'success', data: result });
-    } catch (error: any) {
-      return next(error);
-    }
-  }
+  static getNotifications = asyncHandler(async (req: Request, res: Response) => {
+    const { page, limit } = parsePagination(req.query, { defaultLimit: 5, maxLimit: 50 });
+    const result = await UsersService.getNotifications(req.user!.id, page, limit);
+    return res.status(200).json({ status: 'success', data: result });
+  });
 
-  static async readAllNotifications(req: Request, res: Response, next: NextFunction) {
-    try {
-      const result = await UsersService.markAllNotificationsAsRead(req.user!.id);
-      return res.status(200).json({ status: 'success', data: result });
-    } catch (error: any) {
-      return next(wrapError(error));
-    }
-  }
+  static readAllNotifications = asyncHandler(async (req: Request, res: Response) => {
+    const result = await UsersService.markAllNotificationsAsRead(req.user!.id);
+    return res.status(200).json({ status: 'success', data: result });
+  });
 
-  static async readNotification(req: Request, res: Response, next: NextFunction) {
-    try {
-      const notification = await UsersService.markNotificationAsRead(req.params.id, req.user!.id);
-      return res.status(200).json({ status: 'success', data: { notification } });
-    } catch (error: any) {
-      return next(wrapError(error));
-    }
-  }
+  static readNotification = asyncHandler(async (req: Request, res: Response) => {
+    const notification = await UsersService.markNotificationAsRead(req.params.id, req.user!.id);
+    return res.status(200).json({ status: 'success', data: { notification } });
+  });
 }

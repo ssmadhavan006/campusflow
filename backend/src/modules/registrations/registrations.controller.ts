@@ -1,8 +1,8 @@
-import { Request, Response, NextFunction } from 'express';
+import { Request, Response } from 'express';
 import { RegistrationsService } from './registrations.service';
 import { z } from 'zod';
-import { PaymentStatus } from '@prisma/client';
-import { wrapError } from '../../utils/errors';
+import { asyncHandler } from '../../utils/errors';
+import { parsePagination } from '../../utils/pagination';
 
 export const RegisterForEventSchema = z.object({
   body: z.object({
@@ -23,76 +23,57 @@ export const SubmitReferenceSchema = z.object({
 export const VerifyPaymentSchema = z.object({
   body: z.object({
     reference: z.string().min(5, 'Reference string must be at least 5 characters'),
-    status: z.enum(['PAID', 'FAILED', 'REFUNDED']),
+    status: z.enum(['PAID', 'FAILED']),
   }),
 });
 
 export class RegistrationsController {
-  static async register(req: Request, res: Response, next: NextFunction) {
-    try {
-      const { eventId } = req.body;
-      const reg = await RegistrationsService.registerForEvent(eventId, req.user!.id);
-      return res.status(201).json({ status: 'success', data: { registration: reg } });
-    } catch (error: any) {
-      return next(wrapError(error));
-    }
-  }
+  static register = asyncHandler(async (req: Request, res: Response) => {
+    const reg = await RegistrationsService.registerForEvent(req.body.eventId, req.user!.id);
+    return res.status(201).json({ status: 'success', data: { registration: reg } });
+  });
 
-  static async cancel(req: Request, res: Response, next: NextFunction) {
-    try {
-      const reg = await RegistrationsService.cancelRegistration(req.params.id, req.user!.id, req.user!.role);
-      return res.status(200).json({ status: 'success', data: { registration: reg } });
-    } catch (error: any) {
-      return next(wrapError(error));
-    }
-  }
+  static cancel = asyncHandler(async (req: Request, res: Response) => {
+    const reg = await RegistrationsService.cancelRegistration(req.params.id, req.user!.id, req.user!.role);
+    return res.status(200).json({ status: 'success', data: { registration: reg } });
+  });
 
-  static async getByEvent(req: Request, res: Response, next: NextFunction) {
-    try {
-      const list = await RegistrationsService.getRegistrationsByEvent(req.params.eventId, req.user!.id, req.user!.role);
-      return res.status(200).json({ status: 'success', data: { registrations: list } });
-    } catch (error: any) {
-      return next(wrapError(error));
-    }
-  }
+  static getByEvent = asyncHandler(async (req: Request, res: Response) => {
+    const list = await RegistrationsService.getRegistrationsByEvent(
+      req.params.eventId,
+      req.user!.id,
+      req.user!.role
+    );
+    return res.status(200).json({ status: 'success', data: { registrations: list } });
+  });
 
-  static async getMy(req: Request, res: Response, next: NextFunction) {
-    try {
-      const page = req.query.page ? parseInt(req.query.page as string, 10) : 1;
-      const limit = req.query.limit ? parseInt(req.query.limit as string, 10) : 10;
-      const result = await RegistrationsService.getMyRegistrations(req.user!.id, page, limit);
-      return res.status(200).json({ status: 'success', data: { registrations: result.registrations, total: result.total, page: result.page } });
-    } catch (error: any) {
-      return next(error);
-    }
-  }
+  static getMy = asyncHandler(async (req: Request, res: Response) => {
+    const { page, limit } = parsePagination(req.query, { defaultLimit: 10, maxLimit: 100 });
+    const result = await RegistrationsService.getMyRegistrations(req.user!.id, page, limit);
+    return res.status(200).json({
+      status: 'success',
+      data: { registrations: result.registrations, total: result.total, page: result.page },
+    });
+  });
 
-  static async submitReference(req: Request, res: Response, next: NextFunction) {
-    try {
-      const payment = await RegistrationsService.submitPaymentReference(
-        req.params.id,
-        req.user!.id,
-        req.body.reference
-      );
-      return res.status(200).json({ status: 'success', data: { payment } });
-    } catch (error: any) {
-      return next(wrapError(error));
-    }
-  }
+  static submitReference = asyncHandler(async (req: Request, res: Response) => {
+    const payment = await RegistrationsService.submitPaymentReference(
+      req.params.id,
+      req.user!.id,
+      req.body.reference
+    );
+    return res.status(200).json({ status: 'success', data: { payment } });
+  });
 
-  static async verifyPayment(req: Request, res: Response, next: NextFunction) {
-    try {
-      const { reference, status } = req.body;
-      const reg = await RegistrationsService.verifyPayment(
-        req.params.id,
-        reference,
-        status as PaymentStatus,
-        req.user!.id,
-        req.user!.role
-      );
-      return res.status(200).json({ status: 'success', data: { registration: reg } });
-    } catch (error: any) {
-      return next(wrapError(error));
-    }
-  }
+  static verifyPayment = asyncHandler(async (req: Request, res: Response) => {
+    const { reference, status } = req.body;
+    const reg = await RegistrationsService.verifyPayment(
+      req.params.id,
+      reference,
+      status,
+      req.user!.id,
+      req.user!.role
+    );
+    return res.status(200).json({ status: 'success', data: { registration: reg } });
+  });
 }

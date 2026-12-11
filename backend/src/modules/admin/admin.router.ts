@@ -8,11 +8,9 @@ import { Role } from '@prisma/client';
 
 const router = Router();
 
-// CSV import only — kept in memory (never written to disk) and capped well below
-// the JSON body's 10mb ceiling since a user-list CSV is tiny text.
+// CSV import only — kept in memory and capped well below the 10mb poster JSON ceiling.
 const upload = multer({ storage: multer.memoryStorage(), limits: { fileSize: 2 * 1024 * 1024 } });
 
-// Secure all admin routes
 router.use(authenticate);
 router.use(authorize([Role.ADMIN]));
 

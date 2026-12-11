@@ -40,28 +40,19 @@ router.delete(
   ClubsController.remove
 );
 
-// Any authenticated member may leave a club they belong to.
 router.delete('/:id/leave', authenticate, writeRateLimiter, ClubsController.leave);
 
 router.post(
   '/:id/join',
   authenticate,
-  authorize([Role.ADMIN, Role.FACULTY, Role.HOD, Role.STUDENT]),
   writeRateLimiter,
   validate(JoinClubSchema),
   ClubsController.join
 );
-router.delete(
-  '/:id/members/:userId',
-  authenticate,
-  authorize([Role.ADMIN, Role.FACULTY, Role.HOD, Role.STUDENT]),
-  writeRateLimiter,
-  ClubsController.removeMember
-);
+router.delete('/:id/members/:userId', authenticate, writeRateLimiter, ClubsController.removeMember);
 router.put(
   '/:id/members/:userId',
   authenticate,
-  authorize([Role.ADMIN, Role.FACULTY, Role.HOD, Role.STUDENT]),
   writeRateLimiter,
   validate(UpdateMemberRoleSchema),
   ClubsController.updateMemberRole

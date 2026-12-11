@@ -1,10 +1,21 @@
 import { prisma } from '../../config/db';
-import { EventStatus, Role, RegistrationStatus, PaymentStatus } from '@prisma/client';
+import { EventStatus, Prisma, Role, RegistrationStatus, PaymentStatus } from '@prisma/client';
 import { logAudit } from '../../utils/audit';
-import { validateStatusTransition } from './events.utils';
+import {
+  PRIVATE_EVENT_STATUSES,
+  PUBLIC_EVENT_STATUSES,
+  validateStatusTransition,
+} from './events.utils';
 import { storageService } from '../../utils/storage';
-import { getEventManagementContext } from '../../utils/eventAuthz';
+import {
+  assertCanManageEvent,
+  assertCanReviewEvent,
+  canHodAccessEvent,
+  normalizeDepartment,
+} from '../../domain/authz';
+import { PRIVILEGED_CLUB_ROLES } from '../../utils/clubRoles';
 import { notifyUser } from '../../utils/notify';
+import { BadRequestError, ForbiddenError, NotFoundError } from '../../utils/errors';
 
 const csvField = (value: unknown): string => {
   const str = value === null || value === undefined ? '' : String(value);
@@ -22,66 +33,74 @@ const toCsv = (headers: string[], rows: (string | number)[][]): string => {
   return lines.join('\n');
 };
 
+const deleteLocalPoster = async (poster?: string | null) => {
+  if (!poster?.startsWith('posters/')) return;
+  try {
+    await storageService.deleteFile(poster);
+  } catch (err) {
+    console.error(`[POSTER_CLEANUP_ERROR] Failed to delete poster ${poster}:`, err);
+  }
+};
+
 export class EventsService {
-  static async savePosterBase64(base64Str: string): Promise<string> {
-    const matches = base64Str.match(/^data:([A-Za-z-+/]+);base64,(.+)$/);
+  private static async resolvePosterPath(poster?: string): Promise<string | undefined> {
+    if (!poster) return undefined;
+    if (!poster.startsWith('data:')) return poster;
+
+    const matches = poster.match(/^data:([A-Za-z-+/]+);base64,(.+)$/);
     if (!matches || matches.length !== 3) {
-      throw new Error('Invalid poster image format.');
+      throw new BadRequestError('Invalid poster image format.');
     }
-    const fileType = matches[1];
-    const extension = (fileType.split('/')[1] || 'png').toLowerCase();
+
+    const extension = (matches[1].split('/')[1] || 'png').toLowerCase();
     const allowedExtensions = ['png', 'jpg', 'jpeg', 'gif', 'webp'];
     if (!allowedExtensions.includes(extension)) {
-      throw new Error('Invalid poster image extension.');
+      throw new BadRequestError('Invalid poster image extension.');
     }
+
     const buffer = Buffer.from(matches[2], 'base64');
-    const filename = `posters/poster_${Date.now()}_${Math.random().toString(36).substr(2, 9)}.${extension}`;
+    const filename = `posters/poster_${Date.now()}_${Math.random().toString(36).slice(2, 11)}.${extension}`;
     await storageService.saveFile(filename, buffer);
     return filename;
   }
+
   static async createEvent(data: {
     title: string;
     description: string;
     date: Date;
+    registrationDeadline?: Date | null;
     duration: number;
     location: string;
+    category?: string | null;
     capacity: number;
     isPaid: boolean;
-    price: number;
+    price?: number;
     clubId: string;
     organizerId: string;
     poster?: string;
   }) {
     const club = await prisma.club.findUnique({ where: { id: data.clubId } });
-    if (!club) throw new Error('Club not found.');
+    if (!club) throw new NotFoundError('Club not found.');
 
-    const user = await prisma.user.findUnique({ where: { id: data.organizerId } });
-    if (!user) throw new Error('User not found.');
-
-    if (user.role !== Role.ADMIN && user.role !== Role.FACULTY && user.role !== Role.HOD) {
-      throw new Error('Only faculty coordinators, HODs, or admins can create events.');
+    if (data.registrationDeadline && data.registrationDeadline.getTime() > data.date.getTime()) {
+      throw new BadRequestError('Registration deadline cannot be after the event start time.');
     }
 
-    let posterPath: string | null = null;
-    if (data.poster) {
-      if (data.poster.startsWith('data:')) {
-        posterPath = await this.savePosterBase64(data.poster);
-      } else {
-        posterPath = data.poster;
-      }
-    }
+    const posterPath = (await this.resolvePosterPath(data.poster)) ?? null;
 
     const event = await prisma.event.create({
       data: {
         title: data.title,
         description: data.description,
         date: data.date,
+        registrationDeadline: data.registrationDeadline ?? null,
         duration: data.duration,
         location: data.location,
+        category: data.category?.trim() || null,
         capacity: data.capacity,
         remainingSeats: data.capacity,
         isPaid: data.isPaid,
-        price: data.isPaid ? data.price : 0.0,
+        price: data.isPaid ? (data.price ?? 0) : 0.0,
         status: EventStatus.DRAFT,
         clubId: data.clubId,
         organizerId: data.organizerId,
@@ -96,14 +115,16 @@ export class EventsService {
 
   static async updateEvent(
     id: string,
-    organizerId: string,
+    userId: string,
     role: Role,
     data: Partial<{
       title: string;
       description: string;
       date: Date;
+      registrationDeadline: Date | null;
       duration: number;
       location: string;
+      category: string | null;
       capacity: number;
       isPaid: boolean;
       price: number;
@@ -111,69 +132,68 @@ export class EventsService {
     }>
   ) {
     const event = await prisma.event.findUnique({ where: { id } });
-    if (!event) throw new Error('Event not found.');
+    if (!event) throw new NotFoundError('Event not found.');
 
-    const coHost = await prisma.eventCoHost.findUnique({
-      where: { eventId_userId: { eventId: id, userId: organizerId } },
-    });
-    const isCoHost = !!coHost;
-    if (event.organizerId !== organizerId && role !== Role.ADMIN && role !== Role.HOD && !isCoHost) {
-      throw new Error('Not authorized to update this event.');
-    }
+    await assertCanManageEvent(event, userId, role, 'Not authorized to update this event.');
 
     if (event.status !== EventStatus.DRAFT && event.status !== EventStatus.REJECTED && role !== Role.ADMIN) {
-      throw new Error('Can only update draft or rejected events.');
+      throw new BadRequestError('Can only update draft or rejected events.');
+    }
+
+    const effectiveDate = data.date ?? event.date;
+    const effectiveDeadline =
+      data.registrationDeadline !== undefined ? data.registrationDeadline : event.registrationDeadline;
+    if (effectiveDeadline && effectiveDeadline.getTime() > effectiveDate.getTime()) {
+      throw new BadRequestError('Registration deadline cannot be after the event start time.');
     }
 
     let remainingSeats = event.remainingSeats;
     if (data.capacity !== undefined) {
-      const seatsDifference = data.capacity - event.capacity;
-      remainingSeats = event.remainingSeats + seatsDifference;
+      remainingSeats = event.remainingSeats + (data.capacity - event.capacity);
       if (remainingSeats < 0) {
-        throw new Error('New capacity is less than currently registered seats.');
+        throw new BadRequestError('New capacity is less than currently registered seats.');
       }
     }
 
-    let posterPath: string | undefined = undefined;
-    if (data.poster) {
-      if (data.poster.startsWith('data:')) {
-        posterPath = await this.savePosterBase64(data.poster);
-      } else {
-        posterPath = data.poster;
-      }
-    }
-
-    // Extract poster from data to avoid passing base64 directly to prisma update
-    const { poster, ...prismaUpdateData } = data;
+    const posterPath = await this.resolvePosterPath(data.poster);
 
     const updatedEvent = await prisma.event.update({
       where: { id },
       data: {
-        ...prismaUpdateData,
+        ...(data.title !== undefined ? { title: data.title } : {}),
+        ...(data.description !== undefined ? { description: data.description } : {}),
+        ...(data.date !== undefined ? { date: data.date } : {}),
+        ...(data.registrationDeadline !== undefined
+          ? { registrationDeadline: data.registrationDeadline }
+          : {}),
+        ...(data.duration !== undefined ? { duration: data.duration } : {}),
+        ...(data.location !== undefined ? { location: data.location } : {}),
+        ...(data.category !== undefined ? { category: data.category?.trim() || null } : {}),
+        ...(data.capacity !== undefined ? { capacity: data.capacity } : {}),
+        ...(data.isPaid !== undefined ? { isPaid: data.isPaid } : {}),
+        ...(data.price !== undefined ? { price: data.price } : {}),
         remainingSeats,
         ...(posterPath !== undefined ? { poster: posterPath } : {}),
       },
     });
 
-    await logAudit(organizerId, 'EVENT_UPDATE', 'Event', event.id, data);
+    if (posterPath !== undefined && event.poster && event.poster !== posterPath) {
+      await deleteLocalPoster(event.poster);
+    }
+
+    await logAudit(userId, 'EVENT_UPDATE', 'Event', event.id, data);
 
     return updatedEvent;
   }
 
-  static async submitForApproval(id: string, organizerId: string) {
+  static async submitForApproval(id: string, userId: string, role: Role) {
     const event = await prisma.event.findUnique({ where: { id } });
-    if (!event) throw new Error('Event not found.');
+    if (!event) throw new NotFoundError('Event not found.');
 
-    const coHost = await prisma.eventCoHost.findUnique({
-      where: { eventId_userId: { eventId: id, userId: organizerId } },
-    });
-    const isCoHost = !!coHost;
-    if (event.organizerId !== organizerId && !isCoHost) {
-      throw new Error('Not authorized to submit this event.');
-    }
+    await assertCanManageEvent(event, userId, role, 'Not authorized to submit this event.');
 
     if (!validateStatusTransition(event.status, EventStatus.PENDING_APPROVAL)) {
-      throw new Error(`Cannot submit event for approval from status: ${event.status}`);
+      throw new BadRequestError(`Cannot submit event for approval from status: ${event.status}`);
     }
 
     const updated = await prisma.event.update({
@@ -181,7 +201,7 @@ export class EventsService {
       data: { status: EventStatus.PENDING_APPROVAL },
     });
 
-    await logAudit(organizerId, 'EVENT_SUBMIT', 'Event', id);
+    await logAudit(userId, 'EVENT_SUBMIT', 'Event', id);
 
     return updated;
   }
@@ -189,21 +209,22 @@ export class EventsService {
   static async reviewEvent(
     id: string,
     coordinatorId: string,
+    role: Role,
     approved: boolean,
     comments?: string
   ) {
-    const event = await prisma.event.findUnique({ where: { id } });
-    if (!event) throw new Error('Event not found.');
+    const event = await prisma.event.findUnique({
+      where: { id },
+      include: { club: { select: { department: true } } },
+    });
+    if (!event) throw new NotFoundError('Event not found.');
 
-    const user = await prisma.user.findUnique({ where: { id: coordinatorId } });
-    if (user?.role !== Role.HOD && user?.role !== Role.ADMIN) {
-      throw new Error('Only the HOD or admin can review this event.');
-    }
+    await assertCanReviewEvent(event, coordinatorId, role);
 
     const nextStatus = approved ? EventStatus.APPROVED : EventStatus.REJECTED;
 
     if (!validateStatusTransition(event.status, nextStatus)) {
-      throw new Error(`Cannot transition event to ${nextStatus} from status: ${event.status}`);
+      throw new BadRequestError(`Cannot transition event to ${nextStatus} from status: ${event.status}`);
     }
 
     const [updatedEvent] = await prisma.$transaction([
@@ -228,18 +249,12 @@ export class EventsService {
 
   static async updateStatus(id: string, userId: string, role: Role, nextStatus: EventStatus) {
     const event = await prisma.event.findUnique({ where: { id } });
-    if (!event) throw new Error('Event not found.');
+    if (!event) throw new NotFoundError('Event not found.');
 
-    const coHost = await prisma.eventCoHost.findUnique({
-      where: { eventId_userId: { eventId: id, userId } },
-    });
-    const isCoHost = !!coHost;
-    if (event.organizerId !== userId && role !== Role.ADMIN && role !== Role.HOD && !isCoHost) {
-      throw new Error('Not authorized to change status of this event.');
-    }
+    await assertCanManageEvent(event, userId, role, 'Not authorized to change status of this event.');
 
     if (!validateStatusTransition(event.status, nextStatus)) {
-      throw new Error(`Cannot transition event from ${event.status} to ${nextStatus}`);
+      throw new BadRequestError(`Cannot transition event from ${event.status} to ${nextStatus}`);
     }
 
     const updated = await prisma.event.update({
@@ -253,15 +268,9 @@ export class EventsService {
   }
 
   /**
-   * Advances events whose scheduled time has passed, so the pipeline does not stall
-   * waiting for an organiser to remember to click a status button.
-   *
-   *   APPROVED / REGISTRATION_CLOSED -> ONGOING   once the start time is reached
-   *   ONGOING                        -> COMPLETED once the end time is reached
-   *
-   * It deliberately stops at COMPLETED. Everything past that point (ATTENDANCE_VERIFIED,
-   * OD_GENERATED) represents a human decision — a HOD signing off on who actually
-   * attended — and must never happen automatically.
+   * Advances events whose scheduled start/end time has passed so the pipeline
+   * does not stall waiting on manual clicks. Intentionally stops at COMPLETED:
+   * ATTENDANCE_VERIFIED and OD_GENERATED require explicit HOD sign-off.
    */
   static async advanceLifecycle(now: Date = new Date()) {
     const started = await prisma.event.findMany({
@@ -277,8 +286,7 @@ export class EventsService {
 
     for (const event of started) {
       const endsAt = new Date(event.date.getTime() + event.duration * 60 * 1000);
-      // An event whose whole window elapsed before the sweep ran (server restart,
-      // very short event) jumps straight to COMPLETED rather than sitting in ONGOING.
+      // Events whose entire window elapsed before the sweep ran jump straight to COMPLETED.
       const next = now >= endsAt ? EventStatus.COMPLETED : EventStatus.ONGOING;
 
       await prisma.event.update({ where: { id: event.id }, data: { status: next } });
@@ -307,9 +315,8 @@ export class EventsService {
   }
 
   /**
-   * Reminds registered students the day before an event. Dedupe uses the audit log
-   * rather than a new column: one EVENT_REMINDER_SENT row per event is the marker,
-   * which keeps this additive and avoids a migration for a scheduling detail.
+   * Reminds active registrants ahead of an event. Uses an AuditLog entry as the
+   * dedupe marker to avoid a dedicated schema column for a scheduling detail.
    */
   static async sendUpcomingEventReminders(windowMs: number, now: Date = new Date()) {
     const upcoming = await prisma.event.findMany({
@@ -333,6 +340,10 @@ export class EventsService {
         select: { studentId: true },
       });
 
+      await logAudit(null, 'EVENT_REMINDER_SENT', 'Event', event.id, {
+        recipients: registrations.length,
+      });
+
       await Promise.all(
         registrations.map((r) =>
           notifyUser(
@@ -344,17 +355,67 @@ export class EventsService {
         )
       );
 
-      await logAudit(null, 'EVENT_REMINDER_SENT', 'Event', event.id, {
-        recipients: registrations.length,
-      });
       remindedEvents++;
     }
 
     return { remindedEvents };
   }
 
+  static async getPublicUpcoming() {
+    return prisma.event.findMany({
+      where: {
+        status: { in: [EventStatus.APPROVED, EventStatus.ONGOING] },
+        OR: [{ status: EventStatus.ONGOING }, { date: { gte: new Date() } }],
+      },
+      select: {
+        id: true,
+        title: true,
+        date: true,
+        registrationDeadline: true,
+        duration: true,
+        location: true,
+        category: true,
+        capacity: true,
+        remainingSeats: true,
+        isPaid: true,
+        price: true,
+        status: true,
+        club: { select: { name: true, department: true } },
+      },
+      orderBy: { date: 'asc' },
+      take: 6,
+    });
+  }
+
+  static async getEventIcs(eventId: string, userId: string, role: Role): Promise<string> {
+    const event = await this.getEventById(eventId, userId, role);
+    const fmtUtc = (d: Date) =>
+      d.toISOString().replace(/[-:]/g, '').replace(/\.\d{3}Z$/, 'Z');
+    const esc = (s: string) =>
+      s.replace(/\\/g, '\\\\').replace(/\r?\n/g, '\\n').replace(/,/g, '\\,').replace(/;/g, '\\;');
+    const end = new Date(event.date.getTime() + event.duration * 60 * 1000);
+
+    return [
+      'BEGIN:VCALENDAR',
+      'VERSION:2.0',
+      'PRODID:-//CampusFlow//Event Calendar//EN',
+      'BEGIN:VEVENT',
+      `UID:${event.id}@campusflow`,
+      `DTSTAMP:${fmtUtc(new Date())}`,
+      `DTSTART:${fmtUtc(event.date)}`,
+      `DTEND:${fmtUtc(end)}`,
+      `SUMMARY:${esc(event.title)}`,
+      `LOCATION:${esc(event.location)}`,
+      `DESCRIPTION:${esc(event.description)}`,
+      'END:VEVENT',
+      'END:VCALENDAR',
+      '',
+    ].join('\r\n');
+  }
+
   static async getEvents(filters: {
     status?: EventStatus;
+    statuses?: EventStatus[];
     clubId?: string;
     role?: Role;
     userId?: string;
@@ -367,7 +428,7 @@ export class EventsService {
     dateTo?: string;
     availableOnly?: boolean;
   }) {
-    const where: any = {};
+    const where: Prisma.EventWhereInput = {};
     const page = filters.page || 1;
     const limit = filters.limit || 10;
     const skip = (page - 1) * limit;
@@ -389,79 +450,86 @@ export class EventsService {
       where.isPaid = false;
     }
 
-    if (filters.dateFrom) {
-      where.date = { ...where.date, gte: new Date(filters.dateFrom) };
-    }
-    if (filters.dateTo) {
-      where.date = { ...where.date, lte: new Date(filters.dateTo) };
+    if (filters.dateFrom || filters.dateTo) {
+      where.date = {
+        ...(filters.dateFrom ? { gte: new Date(filters.dateFrom) } : {}),
+        ...(filters.dateTo ? { lte: new Date(filters.dateTo) } : {}),
+      };
     }
 
     if (filters.availableOnly) {
       where.remainingSeats = { gt: 0 };
     }
 
-    // Merges an additional OR-clause into `where` alongside any existing OR from the
-    // search filter above, without clobbering it. Applying an `ownerOr` array directly
-    // as `where.OR` when a search-derived `where.OR` already exists would silently
-    // overwrite the search terms; wrapping both under `where.AND` preserves both
-    // conditions (a Prisma `AND` of two `OR` groups, not an `OR` wrapped in another array).
-    const mergeOwnerOr = (ownerOr: any[]) => {
+    // Preserve any search-derived `where.OR` by joining extra OR groups under `where.AND`.
+    const mergeOrClause = (extraOr: Prisma.EventWhereInput[]) => {
       if (where.OR) {
-        where.AND = [...(where.AND || []), { OR: where.OR }, { OR: ownerOr }];
+        const existingAnd = Array.isArray(where.AND) ? where.AND : where.AND ? [where.AND] : [];
+        where.AND = [...existingAnd, { OR: where.OR }, { OR: extraOr }];
         delete where.OR;
       } else {
-        where.OR = ownerOr;
+        where.OR = extraOr;
       }
     };
 
-    // A club coordinator or leader is the intended approver for events submitted by
-    // other members of their own department — not just the event's organizer, the
-    // club's creator, or an explicitly assigned co-host.
-    const coordinatorOr = (userId: string) => ({
-      club: { members: { some: { userId, role: { in: ['COORDINATOR', 'LEADER'] } } } },
-    });
+    const managerFilters = (userId: string): Prisma.EventWhereInput[] => [
+      { organizerId: userId },
+      { club: { createdById: userId } },
+      { coHosts: { some: { userId } } },
+      { club: { members: { some: { userId, role: { in: [...PRIVILEGED_CLUB_ROLES] } } } } },
+    ];
+
+    const requestedStatuses = filters.statuses?.length
+      ? filters.statuses
+      : filters.status
+        ? [filters.status]
+        : null;
+    const statusCondition = requestedStatuses
+      ? requestedStatuses.length === 1
+        ? requestedStatuses[0]
+        : { in: requestedStatuses }
+      : undefined;
 
     if (filters.onlyManage && filters.userId) {
-      mergeOwnerOr([
-        { organizerId: filters.userId },
-        { club: { createdById: filters.userId } },
-        { coHosts: { some: { userId: filters.userId } } },
-        coordinatorOr(filters.userId),
-      ]);
-      if (filters.status) {
-        where.status = filters.status;
+      if (filters.role !== Role.ADMIN) {
+        mergeOrClause(managerFilters(filters.userId));
+      }
+      if (statusCondition) {
+        where.status = statusCondition;
       }
     } else if (filters.role === Role.ADMIN) {
-      if (filters.status) {
-        where.status = filters.status;
+      if (statusCondition) {
+        where.status = statusCondition;
+      }
+    } else if (filters.role === Role.HOD && filters.userId) {
+      const hodUser = await prisma.user.findUnique({
+        where: { id: filters.userId },
+        select: { department: true },
+      });
+      const hodDept = normalizeDepartment(hodUser?.department);
+      const hodScopes: Prisma.EventWhereInput[] = [...managerFilters(filters.userId)];
+      if (hodDept) {
+        hodScopes.push({ club: { department: { equals: hodDept, mode: 'insensitive' } } });
+      }
+      mergeOrClause(hodScopes);
+      if (statusCondition) {
+        where.status = statusCondition;
       }
     } else {
-      const publicStatuses = [
-        EventStatus.APPROVED,
-        EventStatus.REGISTRATION_CLOSED,
-        EventStatus.ONGOING,
-        EventStatus.COMPLETED,
-        EventStatus.ATTENDANCE_VERIFIED,
-        EventStatus.OD_GENERATED,
-      ];
+      const publicStatuses = [...PUBLIC_EVENT_STATUSES];
 
-      if (filters.status) {
-        where.status = filters.status;
-        if (!(publicStatuses as any[]).includes(filters.status) && filters.userId) {
-          mergeOwnerOr([
-            { organizerId: filters.userId },
-            { club: { createdById: filters.userId } },
-            { coHosts: { some: { userId: filters.userId } } },
-            coordinatorOr(filters.userId),
+      if (requestedStatuses && statusCondition) {
+        where.status = statusCondition;
+        if (requestedStatuses.some((s) => !publicStatuses.includes(s))) {
+          mergeOrClause([
+            { status: { in: publicStatuses } },
+            ...(filters.userId ? managerFilters(filters.userId) : []),
           ]);
         }
       } else {
-        mergeOwnerOr([
+        mergeOrClause([
           { status: { in: publicStatuses } },
-          { organizerId: filters.userId },
-          { club: { createdById: filters.userId } },
-          { coHosts: { some: { userId: filters.userId } } },
-          ...(filters.userId ? [coordinatorOr(filters.userId)] : []),
+          ...(filters.userId ? managerFilters(filters.userId) : []),
         ]);
       }
     }
@@ -482,12 +550,9 @@ export class EventsService {
     ]);
 
     if (events.length === 0) {
-      return { events: [], total, page, limit };
+      return { events: [], total, page };
     }
 
-    // Per-event waitlist depth and revenue. Two grouped queries scoped to the page's
-    // event ids, rather than sub-selects on every row — the organiser dashboard reads
-    // these on every event card and they were previously always zero (NEW-002).
     const eventIds = events.map((e) => e.id);
 
     const [waitlistGroups, activeGroups] = await Promise.all([
@@ -503,30 +568,31 @@ export class EventsService {
       }),
     ]);
 
-    // Revenue has to be per event, which groupBy cannot express across the relation.
-    // Only paid events need it, so these aggregates are bounded by the paid events on
-    // this page — usually zero or a handful.
-    const paidEventIds = events.filter((e) => e.isPaid).map((e) => e.id);
+    const includeFinancials =
+      filters.role === Role.ADMIN || filters.role === Role.HOD || filters.role === Role.FACULTY;
+    const paidEventIds = includeFinancials ? events.filter((e) => e.isPaid).map((e) => e.id) : [];
     const revenueByEvent = new Map<string, { collected: number; pending: number }>();
 
-    await Promise.all(
-      paidEventIds.map(async (eventId) => {
-        const [paid, pending] = await Promise.all([
-          prisma.payment.aggregate({
-            where: { status: PaymentStatus.PAID, registration: { eventId } },
-            _sum: { amount: true },
-          }),
-          prisma.payment.aggregate({
-            where: { status: PaymentStatus.PENDING, registration: { eventId } },
-            _sum: { amount: true },
-          }),
-        ]);
-        revenueByEvent.set(eventId, {
-          collected: Number(paid._sum.amount ?? 0),
-          pending: Number(pending._sum.amount ?? 0),
-        });
-      })
-    );
+    if (paidEventIds.length > 0) {
+      const paymentSums = await prisma.$queryRaw<
+        { eventId: string; status: PaymentStatus; total: Prisma.Decimal | null }[]
+      >`
+        SELECT r."eventId", p."status", SUM(p."amount") AS "total"
+        FROM "Payment" p
+        INNER JOIN "Registration" r ON r."id" = p."registrationId"
+        WHERE r."eventId" IN (${Prisma.join(paidEventIds)})
+          AND p."status" IN ('PAID', 'PENDING')
+        GROUP BY r."eventId", p."status"
+      `;
+
+      for (const row of paymentSums) {
+        const entry = revenueByEvent.get(row.eventId) ?? { collected: 0, pending: 0 };
+        const amount = Number(row.total ?? 0);
+        if (row.status === PaymentStatus.PAID) entry.collected = amount;
+        else if (row.status === PaymentStatus.PENDING) entry.pending = amount;
+        revenueByEvent.set(row.eventId, entry);
+      }
+    }
 
     const waitlistByEvent = new Map(waitlistGroups.map((g) => [g.eventId, g._count._all]));
     const activeByEvent = new Map(activeGroups.map((g) => [g.eventId, g._count._all]));
@@ -535,18 +601,22 @@ export class EventsService {
       ...event,
       waitlistCount: waitlistByEvent.get(event.id) ?? 0,
       activeCount: activeByEvent.get(event.id) ?? 0,
-      revenueCollected: revenueByEvent.get(event.id)?.collected ?? 0,
-      revenuePending: revenueByEvent.get(event.id)?.pending ?? 0,
+      ...(includeFinancials
+        ? {
+            revenueCollected: revenueByEvent.get(event.id)?.collected ?? 0,
+            revenuePending: revenueByEvent.get(event.id)?.pending ?? 0,
+          }
+        : {}),
     }));
 
-    return { events: enriched, total, page, limit };
+    return { events: enriched, total, page };
   }
 
   static async getEventById(id: string, userId: string, role: Role) {
     const event = await prisma.event.findUnique({
       where: { id },
       include: {
-        club: { select: { id: true, name: true } },
+        club: { select: { id: true, name: true, department: true } },
         organizer: { select: { id: true, name: true, email: true } },
         approvals: {
           include: { coordinator: { select: { name: true } } },
@@ -561,15 +631,13 @@ export class EventsService {
       },
     });
 
-    if (!event) throw new Error('Event not found.');
+    if (!event) throw new NotFoundError('Event not found.');
 
-    const secretStatuses: EventStatus[] = [EventStatus.DRAFT, EventStatus.PENDING_APPROVAL, EventStatus.REJECTED];
-    if (
-      secretStatuses.includes(event.status) &&
-      role === Role.STUDENT &&
-      event.organizerId !== userId
-    ) {
-      throw new Error('Not authorized to view this event.');
+    if (PRIVATE_EVENT_STATUSES.includes(event.status)) {
+      const allowed = await canHodAccessEvent(event, userId, role);
+      if (!allowed) {
+        throw new ForbiddenError('Not authorized to view this event.');
+      }
     }
 
     return event;
@@ -577,19 +645,17 @@ export class EventsService {
 
   static async assignCoHost(eventId: string, email: string, userId: string, role: Role) {
     const event = await prisma.event.findUnique({ where: { id: eventId } });
-    if (!event) throw new Error('Event not found.');
+    if (!event) throw new NotFoundError('Event not found.');
 
-    if (event.organizerId !== userId && role !== Role.ADMIN && role !== Role.HOD) {
-      throw new Error('Only the event host, HOD, or admin can assign co-hosts.');
-    }
+    await assertCanManageEvent(event, userId, role, 'Only event managers or admins can assign co-hosts.');
 
     const coHostUser = await prisma.user.findUnique({ where: { email: email.toLowerCase() } });
     if (!coHostUser) {
-      throw new Error('User not found. Ensure they have registered an account.');
+      throw new NotFoundError('User not found. Ensure they have registered an account.');
     }
 
     if (coHostUser.role !== Role.FACULTY && coHostUser.role !== Role.HOD) {
-      throw new Error('Only faculty members or HODs can be assigned as co-hosts.');
+      throw new BadRequestError('Only faculty members or HODs can be assigned as co-hosts.');
     }
 
     const coHost = await prisma.eventCoHost.create({
@@ -609,19 +675,19 @@ export class EventsService {
 
   static async deleteEvent(id: string, adminId: string) {
     const event = await prisma.event.findUnique({ where: { id } });
-    if (!event) throw new Error('Event not found.');
+    if (!event) throw new NotFoundError('Event not found.');
 
     const deleted = await prisma.event.delete({ where: { id } });
+    await deleteLocalPoster(event.poster);
     await logAudit(adminId, 'EVENT_DELETE', 'Event', id, { title: event.title });
     return deleted;
   }
 
   static async getEventAnalytics(eventId: string, userId: string, role: Role) {
     const event = await prisma.event.findUnique({ where: { id: eventId } });
-    if (!event) throw new Error('Event not found.');
+    if (!event) throw new NotFoundError('Event not found.');
 
-    const ctx = await getEventManagementContext(eventId, event.clubId, event.organizerId, userId, role);
-    if (!ctx.canManage) throw new Error('Not authorized to view analytics for this event.');
+    await assertCanManageEvent(event, userId, role, 'Not authorized to view analytics for this event.');
 
     const [registrations, attendanceCount] = await Promise.all([
       prisma.registration.findMany({
@@ -677,12 +743,16 @@ export class EventsService {
     };
   }
 
-  static async exportEventCsv(eventId: string, type: 'registrations' | 'attendance', userId: string, role: Role): Promise<string> {
+  static async exportEventCsv(
+    eventId: string,
+    type: 'registrations' | 'attendance',
+    userId: string,
+    role: Role
+  ): Promise<string> {
     const event = await prisma.event.findUnique({ where: { id: eventId } });
-    if (!event) throw new Error('Event not found.');
+    if (!event) throw new NotFoundError('Event not found.');
 
-    const ctx = await getEventManagementContext(eventId, event.clubId, event.organizerId, userId, role);
-    if (!ctx.canManage) throw new Error('Not authorized to export data for this event.');
+    await assertCanManageEvent(event, userId, role, 'Not authorized to export data for this event.');
 
     if (type === 'registrations') {
       const registrations = await prisma.registration.findMany({
@@ -730,9 +800,19 @@ export class EventsService {
     );
   }
 
-  static async getAnnouncements(eventId: string) {
-    const event = await prisma.event.findUnique({ where: { id: eventId } });
-    if (!event) throw new Error('Event not found.');
+  static async getAnnouncements(eventId: string, userId: string, role: Role) {
+    const event = await prisma.event.findUnique({
+      where: { id: eventId },
+      include: { club: { select: { department: true } } },
+    });
+    if (!event) throw new NotFoundError('Event not found.');
+
+    if (PRIVATE_EVENT_STATUSES.includes(event.status)) {
+      const allowed = await canHodAccessEvent(event, userId, role);
+      if (!allowed) {
+        throw new ForbiddenError('Not authorized to view announcements for this event.');
+      }
+    }
 
     return prisma.eventAnnouncement.findMany({
       where: { eventId },
@@ -742,10 +822,9 @@ export class EventsService {
 
   static async postAnnouncement(eventId: string, content: string, userId: string, role: Role) {
     const event = await prisma.event.findUnique({ where: { id: eventId } });
-    if (!event) throw new Error('Event not found.');
+    if (!event) throw new NotFoundError('Event not found.');
 
-    const ctx = await getEventManagementContext(eventId, event.clubId, event.organizerId, userId, role);
-    if (!ctx.canManage) throw new Error('Not authorized to post announcements for this event.');
+    await assertCanManageEvent(event, userId, role, 'Not authorized to post announcements for this event.');
 
     const announcement = await prisma.eventAnnouncement.create({
       data: { eventId, content },

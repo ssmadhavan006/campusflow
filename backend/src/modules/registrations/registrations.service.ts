@@ -4,20 +4,26 @@ import crypto from 'crypto';
 import { generateQRToken } from '../../utils/qr';
 import { logAudit } from '../../utils/audit';
 import { notifyUser } from '../../utils/notify';
+import { assertCanManageEvent, assertCanManageODs, canManageEvent } from '../../domain/authz';
+import { emitToEvent } from '../../realtime/socket';
+import { BadRequestError, ConflictError, ForbiddenError, NotFoundError } from '../../utils/errors';
 
 export class RegistrationsService {
   /**
-   * Promotes the oldest waitlisted registration for an event into the seat that was
-   * just freed up (by a cancellation, a rejected payment, or a stale-PENDING expiry).
-   * Must be called from within the same transaction that freed the seat, so the
-   * Event row's lock serializes this against a concurrent new registration attempt.
+   * Releases a held seat and promotes the oldest waitlisted student inside the same
+   * transaction so the Event row lock serializes promotion against new registrations.
    */
-  private static async promoteNextWaitlisted(
+  private static async releaseSeatAndPromoteNext(
     tx: Prisma.TransactionClient,
     eventId: string,
     isPaid: boolean,
     price: Prisma.Decimal | number
   ) {
+    await tx.event.update({
+      where: { id: eventId },
+      data: { remainingSeats: { increment: 1 } },
+    });
+
     const candidate = await tx.registration.findFirst({
       where: { eventId, status: RegistrationStatus.WAITLISTED },
       orderBy: { createdAt: 'asc' },
@@ -46,26 +52,28 @@ export class RegistrationsService {
     return candidate;
   }
 
+  private static async notifyPromotedStudent(studentId: string, eventTitle: string, isPaid: boolean) {
+    await notifyUser(
+      studentId,
+      'You have been moved off the waitlist!',
+      `A seat opened up for "${eventTitle}" and you have been promoted from the waitlist. ${
+        isPaid ? 'Please complete payment to confirm your spot.' : 'Your registration is now active.'
+      }`,
+      { email: true }
+    );
+  }
+
   /**
-   * Releases seats held by students who never paid, so an unpaid hold cannot starve the
-   * waitlist. Runs on the sweep in jobs/scheduler.ts.
-   *
-   * Critically, a registration whose student HAS submitted a transaction reference is
-   * excluded — that seat is not abandoned, it is waiting on a human to approve it, and
-   * expiring it would cancel a student who actually paid. Those sit as PENDING with a
-   * reference until an organizer approves or rejects them.
+   * Releases unpaid holds so abandoned seats do not starve the waitlist.
+   * Excludes registrations that already submitted a payment reference (waiting on organizer review).
    */
   static async expireStalePending(olderThanMs: number) {
     const cutoff = new Date(Date.now() - olderThanMs);
     const stale = await prisma.registration.findMany({
       where: {
         status: RegistrationStatus.PENDING,
-        // updatedAt, not createdAt: a student promoted off the waitlist registered long
-        // ago but only started holding a seat at the moment of promotion. Measuring from
-        // createdAt would expire them on the very next sweep.
+        // Measure from updatedAt because waitlisted students begin holding a seat on promotion.
         updatedAt: { lt: cutoff },
-        // Only genuinely abandoned holds: no payment row at all, or one where the
-        // student never submitted a reference.
         OR: [{ payment: null }, { payment: { reference: null } }],
       },
       include: { event: true },
@@ -86,12 +94,12 @@ export class RegistrationsService {
             data: { status: PaymentStatus.FAILED },
           });
 
-          await tx.event.update({
-            where: { id: registration.eventId },
-            data: { remainingSeats: { increment: 1 } },
-          });
-
-          return this.promoteNextWaitlisted(tx, registration.eventId, registration.event.isPaid, registration.event.price);
+          return this.releaseSeatAndPromoteNext(
+            tx,
+            registration.eventId,
+            registration.event.isPaid,
+            registration.event.price
+          );
         });
 
         expiredCount++;
@@ -107,13 +115,14 @@ export class RegistrationsService {
         );
 
         if (promoted) {
-          await notifyUser(
+          await this.notifyPromotedStudent(
             promoted.studentId,
-            'You have been moved off the waitlist!',
-            `A seat opened up for "${registration.event.title}" and you have been promoted from the waitlist. ${registration.event.isPaid ? 'Please complete payment to confirm your spot.' : 'Your registration is now active.'}`,
-            { email: true }
+            registration.event.title,
+            registration.event.isPaid
           );
         }
+
+        emitToEvent(registration.eventId, 'registration:update', { eventId: registration.eventId });
       } catch (err) {
         console.error(`[EXPIRE_STALE_PENDING_ERROR] Failed to expire registration ${registration.id}:`, err);
       }
@@ -126,38 +135,56 @@ export class RegistrationsService {
     const registrationId = crypto.randomUUID();
     const qrToken = generateQRToken(eventId, registrationId);
 
-    const registration = await prisma.$transaction(async (tx) => {
-      const events = await tx.$queryRaw<any[]>`
-        SELECT id, title, date, status, capacity, "remainingSeats", "isPaid", price
+    const { registration, eventTitle, eventPrice } = await prisma.$transaction(async (tx) => {
+      const events = await tx.$queryRaw<
+        {
+          id: string;
+          title: string;
+          date: Date;
+          registrationDeadline: Date | null;
+          status: string;
+          capacity: number;
+          remainingSeats: number;
+          isPaid: boolean;
+          price: Prisma.Decimal;
+        }[]
+      >`
+        SELECT id, title, date, "registrationDeadline", status, capacity, "remainingSeats", "isPaid", price
         FROM "Event"
         WHERE id = ${eventId}
         FOR UPDATE
       `;
 
       if (!events || events.length === 0) {
-        throw new Error('Event not found.');
+        throw new NotFoundError('Event not found.');
       }
       const event = events[0];
 
       if (event.status !== 'APPROVED') {
-        throw new Error('Registrations are not open for this event.');
+        throw new BadRequestError('Registrations are not open for this event.');
       }
 
-      // An event in the past is not registrable, whatever its stored status says.
-      // Statuses are advanced by a sweep (jobs/scheduler.ts) and by organizers, so
-      // this guards the window between the event starting and its status catching up.
+      if (event.registrationDeadline && new Date(event.registrationDeadline).getTime() <= Date.now()) {
+        throw new BadRequestError('Registration deadline has passed for this event.');
+      }
+
+      // Guard the window between scheduled start and the lifecycle sweep catching up.
       if (new Date(event.date).getTime() <= Date.now()) {
-        throw new Error('Registrations are closed. This event has already started.');
+        throw new BadRequestError('Registrations are closed. This event has already started.');
       }
 
       const existing = await tx.registration.findUnique({
         where: {
           eventId_studentId: { eventId, studentId },
         },
+        include: { attendance: { select: { id: true } } },
       });
 
-      if (existing) {
-        throw new Error('You are already registered for this event.');
+      if (existing && existing.status !== RegistrationStatus.CANCELLED) {
+        throw new ConflictError('You are already registered for this event.');
+      }
+      if (existing?.attendance) {
+        throw new ConflictError('Attendance has already been recorded for your registration.');
       }
 
       let status: RegistrationStatus = RegistrationStatus.ACTIVE;
@@ -169,45 +196,53 @@ export class RegistrationsService {
           where: { id: eventId },
           data: { remainingSeats: { decrement: 1 } },
         });
+        if (event.isPaid) {
+          status = RegistrationStatus.PENDING;
+        }
       }
 
-      if (event.isPaid && status === RegistrationStatus.ACTIVE) {
-        status = RegistrationStatus.PENDING;
-      }
-
-      const newReg = await tx.registration.create({
-        data: {
-          id: registrationId,
-          eventId,
-          studentId,
-          qrToken,
-          status,
-        },
-      });
+      const newReg = existing
+        ? await tx.registration.update({
+            where: { id: existing.id },
+            data: { status, qrToken },
+          })
+        : await tx.registration.create({
+            data: {
+              id: registrationId,
+              eventId,
+              studentId,
+              qrToken,
+              status,
+            },
+          });
 
       if (event.isPaid && status === RegistrationStatus.PENDING) {
-        await tx.payment.create({
-          data: {
+        await tx.payment.upsert({
+          where: { registrationId: newReg.id },
+          create: {
             registrationId: newReg.id,
             amount: event.price,
             status: PaymentStatus.PENDING,
           },
+          update: {
+            amount: event.price,
+            status: PaymentStatus.PENDING,
+            reference: null,
+          },
+        });
+      } else if (existing) {
+        await tx.payment.deleteMany({
+          where: { registrationId: existing.id, status: PaymentStatus.FAILED },
         });
       }
 
-      return newReg;
+      return { registration: newReg, eventTitle: event.title, eventPrice: event.price };
     });
 
     await logAudit(studentId, 'EVENT_REGISTER', 'Registration', registration.id, {
       eventId,
       status: registration.status,
     });
-
-    const event = await prisma.event.findUnique({
-      where: { id: eventId },
-      select: { title: true, price: true },
-    });
-    const eventTitle = event?.title ?? 'the event';
 
     if (registration.status === RegistrationStatus.ACTIVE) {
       await notifyUser(
@@ -220,7 +255,7 @@ export class RegistrationsService {
       await notifyUser(
         studentId,
         'Payment required to confirm your seat',
-        `Your seat for "${eventTitle}" is held pending payment of ${event?.price ?? ''}. Submit your transaction reference from My Registrations — unpaid holds are released automatically.`,
+        `Your seat for "${eventTitle}" is held pending payment of ${eventPrice}. Submit your transaction reference from My Registrations — unpaid holds are released automatically.`,
         { email: true }
       );
     } else {
@@ -232,136 +267,134 @@ export class RegistrationsService {
       );
     }
 
+    emitToEvent(eventId, 'registration:update', { eventId });
+
     return registration;
   }
 
   /**
-   * A student submits the bank/UPI transaction reference for their own held seat.
-   * This deliberately does NOT mark the payment PAID — it only records what the student
-   * claims to have paid, and hands it to an organizer to approve or reject. Students
-   * can never self-verify, which is the whole point of the manual-verification design.
+   * Records a student's UPI/bank transaction reference without marking payment PAID;
+   * manual organizer verification is required to confirm the seat.
    */
   static async submitPaymentReference(registrationId: string, studentId: string, reference: string) {
-    const registration = await prisma.registration.findUnique({
-      where: { id: registrationId },
-      include: { event: { select: { id: true, title: true, organizerId: true, clubId: true } }, payment: true },
-    });
-
-    if (!registration) throw new Error('Registration not found.');
-    if (registration.studentId !== studentId) {
-      throw new Error('Not authorized to submit a payment reference for this registration.');
-    }
-    if (!registration.payment) {
-      throw new Error('This registration has no payment due.');
-    }
-    if (registration.payment.status === PaymentStatus.PAID) {
-      throw new Error('This payment has already been approved.');
-    }
-    if (registration.status === RegistrationStatus.CANCELLED) {
-      throw new Error('This registration has been cancelled and can no longer be paid for.');
-    }
-    if (registration.status === RegistrationStatus.WAITLISTED) {
-      throw new Error('You are on the waitlist. Payment is only required once a seat opens up.');
-    }
-
     const trimmed = reference.trim();
 
-    // Payment.reference is globally unique — surface the clash as a clear message
-    // rather than a raw Prisma constraint error.
-    const clash = await prisma.payment.findFirst({
-      where: { reference: trimmed, NOT: { registrationId } },
-    });
-    if (clash) {
-      throw new Error('That transaction reference has already been submitted for another registration.');
-    }
+    const { updated, eventId, eventTitle, organizerId } = await prisma.$transaction(async (tx) => {
+      // Lock the Registration row so expireStalePending/cancelRegistration cannot cancel it mid-submit.
+      await tx.$queryRaw`SELECT id FROM "Registration" WHERE id = ${registrationId} FOR UPDATE`;
 
-    const updated = await prisma.payment.update({
-      where: { registrationId },
-      data: { reference: trimmed, status: PaymentStatus.PENDING },
+      const registration = await tx.registration.findUnique({
+        where: { id: registrationId },
+        include: { event: { select: { id: true, title: true, organizerId: true, clubId: true } }, payment: true },
+      });
+
+      if (!registration) throw new NotFoundError('Registration not found.');
+      if (registration.studentId !== studentId) {
+        throw new ForbiddenError('Not authorized to submit a payment reference for this registration.');
+      }
+      if (!registration.payment) {
+        throw new BadRequestError('This registration has no payment due.');
+      }
+      if (registration.payment.status === PaymentStatus.PAID) {
+        throw new ConflictError('This payment has already been approved.');
+      }
+      if (registration.status === RegistrationStatus.CANCELLED) {
+        throw new BadRequestError('This registration has been cancelled and can no longer be paid for.');
+      }
+      if (registration.status === RegistrationStatus.WAITLISTED) {
+        throw new BadRequestError('You are on the waitlist. Payment is only required once a seat opens up.');
+      }
+
+      const clash = await tx.payment.findFirst({
+        where: { reference: trimmed, NOT: { registrationId } },
+      });
+      if (clash) {
+        throw new ConflictError('That transaction reference has already been submitted for another registration.');
+      }
+
+      const payment = await tx.payment.update({
+        where: { registrationId },
+        data: { reference: trimmed, status: PaymentStatus.PENDING },
+      });
+
+      return {
+        updated: payment,
+        eventId: registration.eventId,
+        eventTitle: registration.event.title,
+        organizerId: registration.event.organizerId,
+      };
     });
 
     await logAudit(studentId, 'PAYMENT_REFERENCE_SUBMIT', 'Payment', updated.id, {
       registrationId,
-      eventId: registration.eventId,
+      eventId,
     });
 
-    // Tell whoever has to action it that there is something in the queue.
     await notifyUser(
-      registration.event.organizerId,
+      organizerId,
       'Payment awaiting verification',
-      `A student submitted a payment reference for "${registration.event.title}". Review it in the registrants list.`
+      `A student submitted a payment reference for "${eventTitle}". Review it in the registrants list.`
     );
+
+    emitToEvent(eventId, 'registration:update', { eventId });
 
     return updated;
   }
 
-  static async verifyPayment(registrationId: string, reference: string, status: PaymentStatus, userId: string, role: Role) {
+  static async verifyPayment(
+    registrationId: string,
+    reference: string,
+    status: 'PAID' | 'FAILED',
+    userId: string,
+    role: Role
+  ) {
     const registration = await prisma.registration.findUnique({
       where: { id: registrationId },
       include: { event: true, payment: true },
     });
 
-    if (!registration) throw new Error('Registration not found.');
-    if (!registration.payment) throw new Error('No payment record found for this registration.');
+    if (!registration) throw new NotFoundError('Registration not found.');
+    if (!registration.payment) throw new NotFoundError('No payment record found for this registration.');
 
-    const club = await prisma.club.findUnique({ where: { id: registration.event.clubId } });
-    const isCoordinator = club?.createdById === userId;
-    const isCoHost = await prisma.eventCoHost.findUnique({
-      where: { eventId_userId: { eventId: registration.eventId, userId } }
-    }) !== null;
-
-    if (
-      registration.event.organizerId !== userId &&
-      !isCoHost &&
-      !isCoordinator &&
-      role !== Role.ADMIN
-    ) {
-      throw new Error('Not authorized to verify this payment.');
-    }
+    await assertCanManageEvent(registration.event, userId, role, 'Not authorized to verify this payment.');
 
     let promoted: { studentId: string } | null = null;
 
     const updated = await prisma.$transaction(async (tx) => {
-      const currentPayment = await tx.payment.findUnique({ where: { registrationId } });
-      if (!currentPayment) throw new Error('No payment record found for this registration.');
-      if (currentPayment.status === PaymentStatus.PAID) {
-        throw new Error('Payment has already been processed.');
-      }
-
-      await tx.payment.update({
-        where: { registrationId },
-        data: {
-          status,
-          reference,
-        },
+      const { count: paymentUpdated } = await tx.payment.updateMany({
+        where: { registrationId, status: PaymentStatus.PENDING },
+        data: { status, reference },
       });
-
-      let updatedReg;
-      if (status === PaymentStatus.PAID) {
-        updatedReg = await tx.registration.update({
-          where: { id: registrationId },
-          data: { status: RegistrationStatus.ACTIVE },
-          include: { event: true, payment: true },
-        });
-      } else {
-        updatedReg = await tx.registration.update({
-          where: { id: registrationId },
-          data: { status: RegistrationStatus.CANCELLED },
-          include: { event: true, payment: true },
-        });
-
-        await tx.event.update({
-          where: { id: registration.eventId },
-          data: { remainingSeats: { increment: 1 } },
-        });
-
-        promoted = await this.promoteNextWaitlisted(tx, registration.eventId, registration.event.isPaid, registration.event.price);
+      if (paymentUpdated === 0) {
+        throw new ConflictError('Payment has already been processed.');
       }
 
-      return updatedReg;
+      const targetRegStatus =
+        status === PaymentStatus.PAID ? RegistrationStatus.ACTIVE : RegistrationStatus.CANCELLED;
+      const { count: regUpdated } = await tx.registration.updateMany({
+        where: { id: registrationId, status: { not: RegistrationStatus.CANCELLED } },
+        data: { status: targetRegStatus },
+      });
+      if (regUpdated === 0) {
+        throw new ConflictError('Registration has already been cancelled.');
+      }
+
+      if (status === PaymentStatus.FAILED) {
+        promoted = await this.releaseSeatAndPromoteNext(
+          tx,
+          registration.eventId,
+          registration.event.isPaid,
+          registration.event.price
+        );
+      }
+
+      return tx.registration.findUniqueOrThrow({
+        where: { id: registrationId },
+        include: { event: true, payment: true },
+      });
     });
 
-    await logAudit(userId, `PAYMENT_${status}`, 'Payment', registration.payment!.id, {
+    await logAudit(userId, `PAYMENT_${status}`, 'Payment', registration.payment.id, {
       registrationId,
       reference,
     });
@@ -383,13 +416,14 @@ export class RegistrationsService {
     }
 
     if (promoted) {
-      await notifyUser(
+      await this.notifyPromotedStudent(
         (promoted as { studentId: string }).studentId,
-        'You have been moved off the waitlist!',
-        `A seat opened up for "${registration.event.title}" and you have been promoted from the waitlist. ${registration.event.isPaid ? 'Please complete payment to confirm your spot.' : 'Your registration is now active.'}`,
-        { email: true }
+        registration.event.title,
+        registration.event.isPaid
       );
     }
+
+    emitToEvent(registration.eventId, 'registration:update', { eventId: registration.eventId });
 
     return updated;
   }
@@ -400,83 +434,70 @@ export class RegistrationsService {
       include: { event: true },
     });
 
-    if (!registration) throw new Error('Registration not found.');
+    if (!registration) throw new NotFoundError('Registration not found.');
 
-    const club = await prisma.club.findUnique({ where: { id: registration.event.clubId } });
-    const isCoordinator = club?.createdById === userId;
-
-    if (
-      registration.studentId !== userId &&
-      registration.event.organizerId !== userId &&
-      !isCoordinator &&
-      role !== Role.ADMIN
-    ) {
-      throw new Error('Not authorized to cancel this registration.');
-    }
-
-    if (registration.status === RegistrationStatus.CANCELLED) {
-      throw new Error('Registration is already cancelled.');
+    const isOwner = registration.studentId === userId;
+    if (!isOwner && !(await canManageEvent(registration.event, userId, role))) {
+      throw new ForbiddenError('Not authorized to cancel this registration.');
     }
 
     let promoted: { studentId: string } | null = null;
 
     const cancelled = await prisma.$transaction(async (tx) => {
-      const updated = await tx.registration.update({
-        where: { id: registrationId },
+      const { count: releasedCount } = await tx.registration.updateMany({
+        where: {
+          id: registrationId,
+          status: { in: [RegistrationStatus.ACTIVE, RegistrationStatus.PENDING] },
+        },
         data: { status: RegistrationStatus.CANCELLED },
       });
 
-      if (registration.status === RegistrationStatus.ACTIVE || registration.status === RegistrationStatus.PENDING) {
-        await tx.event.update({
-          where: { id: registration.eventId },
-          data: { remainingSeats: { increment: 1 } },
+      if (releasedCount > 0) {
+        await tx.payment.updateMany({
+          where: { registrationId, status: PaymentStatus.PENDING },
+          data: { status: PaymentStatus.FAILED },
         });
-
-        promoted = await this.promoteNextWaitlisted(tx, registration.eventId, registration.event.isPaid, registration.event.price);
+        promoted = await this.releaseSeatAndPromoteNext(
+          tx,
+          registration.eventId,
+          registration.event.isPaid,
+          registration.event.price
+        );
+      } else {
+        const { count: waitlistCount } = await tx.registration.updateMany({
+          where: { id: registrationId, status: RegistrationStatus.WAITLISTED },
+          data: { status: RegistrationStatus.CANCELLED },
+        });
+        if (waitlistCount === 0) {
+          throw new BadRequestError('Registration is already cancelled.');
+        }
       }
 
-      return updated;
+      return tx.registration.findUniqueOrThrow({ where: { id: registrationId } });
     });
 
-    await logAudit(userId, 'REGISTRATION_CANCEL', 'Registration', registrationId, { eventId: registration.eventId });
+    await logAudit(userId, 'REGISTRATION_CANCEL', 'Registration', registrationId, {
+      eventId: registration.eventId,
+    });
 
     if (promoted) {
-      await notifyUser(
+      await this.notifyPromotedStudent(
         (promoted as { studentId: string }).studentId,
-        'You have been moved off the waitlist!',
-        `A seat opened up for "${registration.event.title}" and you have been promoted from the waitlist. ${registration.event.isPaid ? 'Please complete payment to confirm your spot.' : 'Your registration is now active.'}`,
-        { email: true }
+        registration.event.title,
+        registration.event.isPaid
       );
     }
+
+    emitToEvent(registration.eventId, 'registration:update', { eventId: registration.eventId });
 
     return cancelled;
   }
 
   static async getRegistrationsByEvent(eventId: string, userId: string, role: Role) {
     const event = await prisma.event.findUnique({ where: { id: eventId } });
-    if (!event) throw new Error('Event not found.');
+    if (!event) throw new NotFoundError('Event not found.');
 
-    const club = await prisma.club.findUnique({ where: { id: event.clubId } });
-    const isCoordinator = club?.createdById === userId;
-
-    const membership = await prisma.clubMember.findUnique({
-      where: { clubId_userId: { clubId: event.clubId, userId } }
-    });
-    const isLeader = membership?.role === 'HOD' || membership?.role === 'FACULTY';
-
-    const isCoHost = await prisma.eventCoHost.findUnique({
-      where: { eventId_userId: { eventId, userId } }
-    }) !== null;
-
-    if (
-      event.organizerId !== userId &&
-      !isCoHost &&
-      !isCoordinator &&
-      !isLeader &&
-      role !== Role.ADMIN
-    ) {
-      throw new Error('Not authorized to view registrants for this event.');
-    }
+    await assertCanManageODs(event, userId, role, 'Not authorized to view registrants for this event.');
 
     return prisma.registration.findMany({
       where: { eventId },
