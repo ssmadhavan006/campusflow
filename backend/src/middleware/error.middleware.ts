@@ -1,22 +1,40 @@
 import { Request, Response, NextFunction } from 'express';
+import { Prisma } from '@prisma/client';
 import { AppError } from '../utils/errors';
+import { env } from '../config/env';
 
 export const errorHandler = (
-  err: AppError | Error,
+  err: Error,
   req: Request,
   res: Response,
-  next: NextFunction
+  _next: NextFunction
 ) => {
-  const status = err instanceof AppError ? err.statusCode : 500;
-  const code = err instanceof AppError ? err.code : undefined;
-  const message = err.message || 'Internal Server Error';
+  let status = err instanceof AppError ? err.statusCode : 500;
+  let code = err instanceof AppError ? err.code : undefined;
+  let message = err.message || 'Internal Server Error';
+
+  if (err instanceof Prisma.PrismaClientKnownRequestError) {
+    if (err.code === 'P2002') {
+      status = 409;
+      message = 'A record with those unique details already exists.';
+      code = 'UNIQUE_CONFLICT';
+    } else if (err.code === 'P2003') {
+      status = 409;
+      message = 'Cannot complete operation because dependent records exist.';
+      code = 'FOREIGN_KEY_CONFLICT';
+    } else if (err.code === 'P2025') {
+      status = 404;
+      message = 'Requested record not found.';
+      code = 'NOT_FOUND';
+    }
+  }
 
   console.error(`[ERROR] ${req.method} ${req.url} :`, err);
 
   res.status(status).json({
-    status: 'error',
+    status: status >= 500 ? 'error' : 'fail',
     message,
     code,
-    ...(process.env.NODE_ENV === 'development' ? { stack: err.stack } : {}),
+    ...(env.IS_DEVELOPMENT ? { stack: err.stack } : {}),
   });
 };

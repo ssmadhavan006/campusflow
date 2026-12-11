@@ -1,3 +1,5 @@
+import { Request, Response, NextFunction } from 'express';
+
 export class AppError extends Error {
   constructor(
     public message: string,
@@ -39,23 +41,14 @@ export class ConflictError extends AppError {
   }
 }
 
-export function wrapError(error: any): AppError {
-  if (error instanceof AppError) return error;
-
-  const msg = error.message || 'An unexpected error occurred';
-  const lowerMsg = msg.toLowerCase();
-
-  if (lowerMsg.includes('not found') || lowerMsg.includes('no event found')) {
-    return new NotFoundError(msg);
+export class ServiceUnavailableError extends AppError {
+  constructor(message: string = 'Service Unavailable', code?: string) {
+    super(message, 503, code);
   }
-  if (lowerMsg.includes('already exists') || lowerMsg.includes('already a member') || lowerMsg.includes('duplicate')) {
-    return new ConflictError(msg);
-  }
-  if (lowerMsg.includes('not authorized') || lowerMsg.includes('only the') || lowerMsg.includes('cannot leave') || lowerMsg.includes('only an organizer')) {
-    return new ForbiddenError(msg);
-  }
-  if (lowerMsg.includes('unauthorized') || lowerMsg.includes('token') || lowerMsg.includes('invalid credentials') || lowerMsg.includes('verify your email') || lowerMsg.includes('verify email') || lowerMsg.includes('not verified')) {
-    return new UnauthorizedError(msg);
-  }
-  return new BadRequestError(msg);
 }
+
+export const asyncHandler =
+  (fn: (req: Request, res: Response, next: NextFunction) => Promise<unknown>) =>
+  (req: Request, res: Response, next: NextFunction) => {
+    Promise.resolve(fn(req, res, next)).catch(next);
+  };

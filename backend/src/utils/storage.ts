@@ -2,13 +2,7 @@ import fs from 'fs';
 import path from 'path';
 import { env } from '../config/env';
 
-export interface IStorageService {
-  saveFile(key: string, data: Buffer): Promise<string>;
-  deleteFile(key: string): Promise<void>;
-  getFilePath(key: string): string;
-}
-
-class DiskStorageService implements IStorageService {
+class DiskStorageService {
   private baseDir: string;
 
   constructor() {
@@ -39,15 +33,23 @@ class DiskStorageService implements IStorageService {
     return filePath;
   }
 
-  async deleteFile(key: string): Promise<void> {
-    const filePath = this.getSecurePath(key);
-    if (fs.existsSync(filePath)) {
-      await fs.promises.unlink(filePath);
-    }
-  }
-
   getFilePath(key: string): string {
     return this.getSecurePath(key);
+  }
+
+  fileExists(filePath: string): boolean {
+    return fs.existsSync(filePath);
+  }
+
+  async deleteFile(key: string): Promise<void> {
+    const filePath = this.getSecurePath(key);
+    try {
+      await fs.promises.unlink(filePath);
+    } catch (err) {
+      if ((err as NodeJS.ErrnoException).code !== 'ENOENT') {
+        throw err;
+      }
+    }
   }
 }
 

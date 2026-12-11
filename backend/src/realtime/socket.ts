@@ -2,16 +2,18 @@ import { Server as HttpServer } from 'http';
 import { Server as SocketIOServer, Socket } from 'socket.io';
 import jwt from 'jsonwebtoken';
 import { env } from '../config/env';
+import { prisma } from '../config/db';
+import { canManageEvent } from '../domain/authz';
+import { corsOriginValidator } from '../utils/cors';
+import { setRealtimeNotificationEmitter } from '../utils/notify';
 
 const uuidRegex = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 
 let io: SocketIOServer | null = null;
 
-// In-process Map: same single-instance caveat as rateLimit.middleware.ts's limiterStore — this
-// cap becomes `MAX_CONNECTIONS_PER_IP * instanceCount` once this backend runs as multiple
-// replicas (see AUDIT_REPORT.md ISSUE-019).
-const ipConnectionCount = new Map<string, number>();
-const MAX_CONNECTIONS_PER_IP = 10;
+// shortcut: single-instance map; behind multiple replicas move to a Socket.IO Redis adapter.
+const userConnectionCount = new Map<string, number>();
+const MAX_CONNECTIONS_PER_USER = 10;
 
 interface AuthenticatedSocket extends Socket {
   userId?: string;
@@ -20,15 +22,12 @@ interface AuthenticatedSocket extends Socket {
 export function initSocket(httpServer: HttpServer): SocketIOServer {
   io = new SocketIOServer(httpServer, {
     cors: {
-      origin: (origin, callback) => {
-        if (!origin || env.ALLOWED_ORIGINS.includes(origin)) {
-          return callback(null, true);
-        }
-        return callback(new Error('Not allowed by CORS'));
-      },
+      origin: corsOriginValidator,
       credentials: true,
     },
   });
+
+  setRealtimeNotificationEmitter(emitToUser);
 
   io.use((socket: AuthenticatedSocket, next) => {
     try {
@@ -39,36 +38,48 @@ export function initSocket(httpServer: HttpServer): SocketIOServer {
       const decoded = jwt.verify(token, env.JWT_SECRET, { algorithms: ['HS256'] }) as { userId: string };
       socket.userId = decoded.userId;
       return next();
-    } catch (err) {
+    } catch {
       return next(new Error('Invalid or expired token.'));
     }
   });
 
   io.on('connection', (socket: AuthenticatedSocket) => {
-    const ip = socket.handshake.address;
-    const currentCount = ipConnectionCount.get(ip) || 0;
-    if (currentCount >= MAX_CONNECTIONS_PER_IP) {
+    const userId = socket.userId;
+    if (!userId) {
       socket.disconnect(true);
       return;
     }
-    ipConnectionCount.set(ip, currentCount + 1);
+
+    const currentCount = userConnectionCount.get(userId) || 0;
+    if (currentCount >= MAX_CONNECTIONS_PER_USER) {
+      socket.disconnect(true);
+      return;
+    }
+    userConnectionCount.set(userId, currentCount + 1);
 
     socket.on('disconnect', () => {
-      const count = ipConnectionCount.get(ip) || 1;
+      const count = userConnectionCount.get(userId) || 1;
       if (count <= 1) {
-        ipConnectionCount.delete(ip);
+        userConnectionCount.delete(userId);
       } else {
-        ipConnectionCount.set(ip, count - 1);
+        userConnectionCount.set(userId, count - 1);
       }
     });
 
-    if (socket.userId) {
-      socket.join(`user:${socket.userId}`);
-    }
+    socket.join(`user:${userId}`);
 
-    socket.on('event:join', (eventId: string) => {
-      if (typeof eventId === 'string' && uuidRegex.test(eventId)) {
-        socket.join(`event:${eventId}`);
+    socket.on('event:join', async (eventId: string) => {
+      if (typeof eventId !== 'string' || !uuidRegex.test(eventId)) return;
+      try {
+        const [user, event] = await Promise.all([
+          prisma.user.findUnique({ where: { id: userId }, select: { role: true } }),
+          prisma.event.findUnique({ where: { id: eventId }, select: { id: true, clubId: true, organizerId: true } }),
+        ]);
+        if (user && event && (await canManageEvent(event, userId, user.role))) {
+          socket.join(`event:${eventId}`);
+        }
+      } catch {
+        // Ignore transient lookup failures; room join is best-effort live updates.
       }
     });
 
@@ -79,10 +90,6 @@ export function initSocket(httpServer: HttpServer): SocketIOServer {
     });
   });
 
-  return io;
-}
-
-export function getIO(): SocketIOServer | null {
   return io;
 }
 

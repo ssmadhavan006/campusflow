@@ -5,6 +5,7 @@ import path from 'path';
 import helmet from 'helmet';
 import { env } from './config/env';
 import { errorHandler } from './middleware/error.middleware';
+import { corsOriginValidator } from './utils/cors';
 
 import authRoutes from './modules/auth/auth.router';
 import userRoutes from './modules/users/users.router';
@@ -15,34 +16,21 @@ import attendanceRoutes from './modules/attendance/attendance.router';
 import odRoutes from './modules/od/od.router';
 import adminRoutes from './modules/admin/admin.router';
 
-import { authenticate, authenticateStatic } from './middleware/auth.middleware';
-
 const app = express();
 
-// Trusts exactly one hop (the nginx reverse proxy in front of this service — see
-// frontend/nginx.conf, which sets X-Forwarded-For to $proxy_add_x_forwarded_for so the
-// client cannot spoof it). Only correct if nginx (or an equivalent single proxy) is the
-// sole hop between clients and this server; re-check if the deployment topology changes.
+// Trusts one hop (nginx reverse proxy in frontend/nginx.conf sets X-Forwarded-For).
 app.set('trust proxy', 1);
 
 app.use(helmet({
-  crossOriginResourcePolicy: { policy: "cross-origin" }
+  crossOriginResourcePolicy: { policy: 'cross-origin' },
 }));
 
 app.use(cors({
-  origin: (origin, callback) => {
-    if (!origin || env.ALLOWED_ORIGINS.includes(origin)) {
-      callback(null, true);
-    } else {
-      callback(new Error('Not allowed by CORS'));
-    }
-  },
+  origin: corsOriginValidator,
   credentials: true,
 }));
-// Event create/update requests carry a base64-encoded poster image in the JSON body and need a
-// much larger limit than the rest of the API, which only ever exchanges small JSON payloads.
-// Scoping the 10mb limit to just those two routes keeps every other endpoint's worst-case body
-// buffering small (see AUDIT_REPORT.md ISSUE-022).
+
+// Event create/update requests carry base64 poster images; keep all other endpoints bounded at 256kb.
 const defaultJsonParser = express.json({ limit: '256kb' });
 const eventPosterJsonParser = express.json({ limit: '10mb' });
 app.use((req, res, next) => {
@@ -51,7 +39,8 @@ app.use((req, res, next) => {
 });
 app.use(cookieParser());
 
-app.use('/uploads', authenticateStatic, express.static(path.resolve(env.UPLOAD_DIR)));
+// Only public event posters are exposed via static files; private OD PDFs go through /api/od/download.
+app.use('/uploads/posters', express.static(path.resolve(env.UPLOAD_DIR, 'posters')));
 
 app.use('/api/auth', authRoutes);
 app.use('/api/users', userRoutes);
@@ -62,7 +51,7 @@ app.use('/api/attendance', attendanceRoutes);
 app.use('/api/od', odRoutes);
 app.use('/api/admin', adminRoutes);
 
-app.get('/health', (req, res) => {
+app.get('/health', (_req, res) => {
   res.status(200).json({ status: 'ok', timestamp: new Date() });
 });
 

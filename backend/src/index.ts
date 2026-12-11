@@ -26,7 +26,6 @@ const shutdown = async (signal: string) => {
     process.exit(0);
   });
   
-  // Force shutdown after 10s if graceful shutdown hangs
   setTimeout(() => {
     console.error('[SERVER] Graceful shutdown timed out. Forcing exit.');
     process.exit(1);

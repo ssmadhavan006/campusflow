@@ -1,3 +1,4 @@
+import { Prisma } from '@prisma/client';
 import { prisma } from '../config/db';
 
 export const logAudit = async (
@@ -5,7 +6,7 @@ export const logAudit = async (
   action: string,
   entityType: string,
   entityId: string | null,
-  metadata?: Record<string, any>
+  metadata?: Record<string, unknown>
 ) => {
   try {
     await prisma.auditLog.create({
@@ -14,10 +15,13 @@ export const logAudit = async (
         action,
         entityType,
         entityId,
-        metadata: metadata || undefined,
+        metadata: metadata as Prisma.InputJsonValue | undefined,
       },
     });
   } catch (error) {
-    console.error(`[AUDIT_ERROR] Failed to write audit log for action="${action}" entityType="${entityType}" entityId="${entityId}":`, error);
+    console.error(
+      `[AUDIT_ERROR] Failed to write audit log for action="${action}" entityType="${entityType}" entityId="${entityId}":`,
+      error
+    );
   }
 };
