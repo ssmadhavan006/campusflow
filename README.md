@@ -12,21 +12,21 @@ CampusFlow is a secure, premium campus event management application built to str
 ---
 
 ## Core Features
-1. **Interactive Event Directory**: Users can filter, search, and register for department events (free or paid).
+1. **Auth-First Campus Portal & Event Directory**: Signed-in users land directly on their role dashboard; signed-out visitors can preview upcoming public events, sign in, recover passwords via email reset links, or verify On-Duty certificates.
 2. **Robust Ticketing & Payments**:
    - Students submit bank/UPI transaction references for paid events.
    - Organizers view submissions and approve/reject registrations manually (preventing self-verification bypasses).
    - Unpaid seats are automatically expired after 15 minutes to release blocked seats.
-3. **FIFO Waitlist Queue**: Event cancellation automatically promotes waitlisted students in FIFO order, handles payments (if applicable), and issues notifications.
-4. **QR Attendance Scanning**:
-   - Students access HMAC-signed QR tickets from their registrations. A ticket is minted once, at registration, and stays valid — it is scannable from 12 hours before the event until 12 hours after it ends, so registering weeks in advance works exactly as expected.
-   - Assigned gate volunteers scan codes to record attendance. Strict authorization checks ensure only assigned volunteers, hosts, co-hosts, coordinators, HODs, or admins can scan, and duplicate scans are rejected.
-5. **Batch On-Duty (OD) Generation**:
-   - Department heads approve check-in logs.
-   - Batch generator produces authenticated PDF OD certificates with verification keys, allowing HODs to retry any failed generation attempts individually or in bulk, and to revoke a letter issued in error.
+3. **FIFO Waitlist Queue & Scheduling**: Event cancellation automatically promotes waitlisted students in FIFO order; events support registration deadlines, categories, and `.ics` calendar downloads.
+4. **Resilient QR Attendance Scanning**:
+   - Students access HMAC-signed QR tickets from their registrations. A ticket is minted once, at registration, and stays valid — it is scannable from 12 hours before the event until 12 hours after it ends.
+   - Gate volunteers select an active event, scan codes using a custom `Html5Qrcode` view, fall back to online manual roll-number/email lookup, or queue offline scans in IndexedDB for idempotent batch sync (`POST /api/attendance/scan-batch`).
+5. **On-Demand Numbered On-Duty (OD) Letters**:
+   - Department heads (scoped to their department/clubs) approve check-in logs and allocate sequential institutional reference numbers (`OD/<YEAR>/<DEPT>/<SEQ>`).
+   - Individual OD certificates render on demand as PDFs on download, and revoked letters record a public revocation reason and timestamp.
 6. **Public OD Verification**: Every certificate carries a verification ID and a scannable QR pointing at `/verify/:verificationId` — a public page, requiring no account, that confirms whether a printed letter is genuine and whether it has been revoked.
-7. **Automatic Event Lifecycle**: A background sweep advances events past their scheduled start and end (`APPROVED → ONGOING → COMPLETED`), releases unpaid seat holds after 15 minutes, and sends reminders to registered students the day before. Attendance sign-off and OD issuance stay manual — those are human decisions.
-8. **Platform Administration**: Admins can manage departments, adjust user roles (including Head of Department), and monitor system-wide audits.
+7. **Advisory-Locked Background Sweeps**: Background sweeps advance events past their scheduled start and end (`APPROVED → ONGOING → COMPLETED`), release unpaid seat holds after 15 minutes, clean expired reset tokens, and send day-before reminders using PostgreSQL advisory locks (`pg_try_advisory_xact_lock`).
+8. **Organizer Workspace & Platform Administration**: Organizers manage events through a dedicated tabbed workspace (`/organizer/events/:id/*`); admins manage departments, roles, and audit logs.
 
 ---
 
