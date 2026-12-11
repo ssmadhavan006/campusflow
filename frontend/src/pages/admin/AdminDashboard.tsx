@@ -2,7 +2,12 @@ import React, { useState, useEffect } from 'react';
 import { api } from '../../services/api';
 import { useAuth } from '../../context/AuthContext';
 import { usePageMeta } from '../../hooks/usePageMeta';
+import { AdminStats, AuditLogItem, Role, User } from '../../types/domain';
+import { getErrorMessage } from '../../utils/errors';
+import { ChipColor, formatStatus } from '../../utils/format';
+import { USER_ROLE_OPTIONS } from '../../utils/permissions';
 import { ConfirmationDialog } from '../../components/common/ConfirmationDialog';
+import { PaginationBar } from '../../components/common/PaginationBar';
 import {
   Box,
   Typography,
@@ -31,6 +36,7 @@ import {
   DialogContent,
   DialogActions,
   InputLabel,
+  useTheme,
 } from '@mui/material';
 import {
   Delete as DeleteIcon,
@@ -53,29 +59,9 @@ import {
   ResponsiveContainer,
 } from 'recharts';
 
-interface User {
-  id: string;
-  name: string;
-  email: string;
-  role: string;
-  rollNumber?: string;
-  department?: string;
-}
+const ITEMS_PER_PAGE = 10;
 
-interface AuditLog {
-  id: string;
-  action: string;
-  entityType: string;
-  entityId: string;
-  timestamp: string;
-  metadata?: any;
-  user?: {
-    name: string;
-    email: string;
-  };
-}
-
-const getActionColor = (action: string) => {
+const getActionColor = (action: string): ChipColor => {
   const act = action.toUpperCase();
   if (act.includes('DELETE') || act.includes('REVOKE') || act.includes('CANCEL')) return 'error';
   if (act.includes('CREATE') || act.includes('REGISTER') || act.includes('APPROVE') || act.includes('PROMOTE')) return 'success';
@@ -87,22 +73,22 @@ const getActionColor = (action: string) => {
 export const AdminDashboard: React.FC = () => {
   usePageMeta({ title: 'Admin' });
   const { user } = useAuth();
+  const theme = useTheme();
   const [users, setUsers] = useState<User[]>([]);
-  const [auditLogs, setAuditLogs] = useState<AuditLog[]>([]);
-  const [stats, setStats] = useState<any>(null);
-  
+  const [auditLogs, setAuditLogs] = useState<AuditLogItem[]>([]);
+  const [stats, setStats] = useState<AdminStats | null>(null);
+
   const [tabIndex, setTabIndex] = useState(0);
   const [loading, setLoading] = useState(false);
   const [statsLoading, setStatsLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [deletingUserId, setDeletingUserId] = useState<string | null>(null);
 
-  // User creation states
   const [createOpen, setCreateOpen] = useState(false);
   const [createEmail, setCreateEmail] = useState('');
   const [createPassword, setCreatePassword] = useState('');
   const [createName, setCreateName] = useState('');
-  const [createRole, setCreateRole] = useState('STUDENT');
+  const [createRole, setCreateRole] = useState<Role>('STUDENT');
   const [createRollNumber, setCreateRollNumber] = useState('');
   const [createDepartment, setCreateDepartment] = useState('');
   const [createClass, setCreateClass] = useState('');
@@ -111,32 +97,31 @@ export const AdminDashboard: React.FC = () => {
   const [createSuccess, setCreateSuccess] = useState<string | null>(null);
   const [createLoading, setCreateLoading] = useState(false);
 
-  // CSV Import states
   const [importOpen, setImportOpen] = useState(false);
   const [importFile, setImportFile] = useState<File | null>(null);
   const [importError, setImportError] = useState<string | null>(null);
   const [importSuccess, setImportSuccess] = useState<string | null>(null);
   const [importLoading, setImportLoading] = useState(false);
 
-  // Pagination & Search States
   const [usersPage, setUsersPage] = useState(1);
   const [usersTotal, setUsersTotal] = useState(0);
   const [usersSearch, setUsersSearch] = useState('');
-  
+
   const [logsPage, setLogsPage] = useState(1);
   const [logsTotal, setLogsTotal] = useState(0);
-  const limit = 10;
 
   const fetchUsers = async (page = 1, search = '') => {
     setLoading(true);
     setError(null);
     try {
-      const res = await api.get(`/admin/users?page=${page}&limit=${limit}&search=${encodeURIComponent(search)}`);
+      const res = await api.get(
+        `/admin/users?page=${page}&limit=${ITEMS_PER_PAGE}&search=${encodeURIComponent(search)}`
+      );
       setUsers(res.data.data.users);
       setUsersTotal(res.data.data.total || 0);
       setUsersPage(res.data.data.page || 1);
-    } catch (err: any) {
-      setError(err.response?.data?.message || 'Failed to fetch users list.');
+    } catch (err) {
+      setError(getErrorMessage(err, 'Failed to fetch users list.'));
     } finally {
       setLoading(false);
     }
@@ -146,12 +131,12 @@ export const AdminDashboard: React.FC = () => {
     setLoading(true);
     setError(null);
     try {
-      const res = await api.get(`/admin/audit-logs?page=${page}&limit=${limit}`);
+      const res = await api.get(`/admin/audit-logs?page=${page}&limit=${ITEMS_PER_PAGE}`);
       setAuditLogs(res.data.data.auditLogs);
       setLogsTotal(res.data.data.total || 0);
       setLogsPage(res.data.data.page || 1);
-    } catch (err: any) {
-      setError(err.response?.data?.message || 'Failed to fetch audit logs.');
+    } catch (err) {
+      setError(getErrorMessage(err, 'Failed to fetch audit logs.'));
     } finally {
       setLoading(false);
     }
@@ -163,22 +148,19 @@ export const AdminDashboard: React.FC = () => {
     try {
       const res = await api.get('/admin/stats');
       setStats(res.data.data.stats);
-    } catch (err: any) {
-      setError(err.response?.data?.message || 'Failed to fetch system metrics.');
+    } catch (err) {
+      setError(getErrorMessage(err, 'Failed to fetch system metrics.'));
     } finally {
       setStatsLoading(false);
     }
   };
 
-  const handleFileChange = (e: React.ChangeEvent<HTMLInputElement>) => {
-    if (e.target.files && e.target.files.length > 0) {
-      setImportFile(e.target.files[0]);
-    }
-  };
-
   const handleBulkImport = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (!importFile) return setImportError('Please select a CSV file.');
+    if (!importFile) {
+      setImportError('Please select a CSV file.');
+      return;
+    }
     setImportLoading(true);
     setImportError(null);
     setImportSuccess(null);
@@ -193,8 +175,8 @@ export const AdminDashboard: React.FC = () => {
       setImportSuccess(`Import successful! ${res.data.data.createdCount} accounts created.`);
       setImportFile(null);
       fetchUsers(1, usersSearch);
-    } catch (err: any) {
-      setImportError(err.response?.data?.message || 'Failed to import CSV.');
+    } catch (err) {
+      setImportError(getErrorMessage(err, 'Failed to import CSV.'));
     } finally {
       setImportLoading(false);
     }
@@ -210,15 +192,13 @@ export const AdminDashboard: React.FC = () => {
     }
   }, [tabIndex]);
 
-  const handleRoleChange = async (userId: string, newRole: string) => {
+  const handleRoleChange = async (userId: string, newRole: Role) => {
     setError(null);
     try {
       await api.put(`/admin/users/${userId}/role`, { role: newRole });
-      setUsers((prev) =>
-        prev.map((u) => (u.id === userId ? { ...u, role: newRole } : u))
-      );
-    } catch (err: any) {
-      setError(err.response?.data?.message || 'Failed to update user role.');
+      setUsers((prev) => prev.map((u) => (u.id === userId ? { ...u, role: newRole } : u)));
+    } catch (err) {
+      setError(getErrorMessage(err, 'Failed to update user role.'));
     }
   };
 
@@ -248,8 +228,8 @@ export const AdminDashboard: React.FC = () => {
       setCreateClass('');
       setCreateSection('');
       fetchUsers(1, usersSearch);
-    } catch (err: any) {
-      setCreateError(err.response?.data?.message || 'Failed to create user account.');
+    } catch (err) {
+      setCreateError(getErrorMessage(err, 'Failed to create user account.'));
     } finally {
       setCreateLoading(false);
     }
@@ -272,23 +252,34 @@ export const AdminDashboard: React.FC = () => {
     try {
       await api.delete(`/admin/users/${userId}`);
       fetchUsers(usersPage, usersSearch);
-    } catch (err: any) {
-      setError(err.response?.data?.message || 'Failed to delete user account.');
+    } catch (err) {
+      setError(getErrorMessage(err, 'Failed to delete user account.'));
     }
   };
+
+  const roleChartColors = [
+    theme.palette.primary.main,
+    theme.palette.success.main,
+    theme.palette.warning.main,
+    theme.palette.secondary.main,
+  ];
 
   return (
     <Box>
       <Box mb={4}>
-        <Typography variant="h4" sx={{ fontWeight: 'bold', mb: 1 }}>
+        <Typography variant="h4" sx={{ mb: 0.75 }}>
           Platform Administration
         </Typography>
         <Typography variant="body2" color="text.secondary">
-          Monitor system actions, manage account permissions, adjust security roles, and view access audit trails.
+          Manage user roles, bulk-import accounts, and inspect audit logs and platform metrics.
         </Typography>
       </Box>
 
-      {error && <Alert severity="error" sx={{ mb: 3 }} onClose={() => setError(null)}>{error}</Alert>}
+      {error && (
+        <Alert severity="error" sx={{ mb: 3 }} onClose={() => setError(null)}>
+          {error}
+        </Alert>
+      )}
 
       <Box sx={{ borderBottom: 1, borderColor: 'divider', mb: 3 }}>
         <Tabs value={tabIndex} onChange={(_, val) => setTabIndex(val)} aria-label="Admin tasks">
@@ -307,7 +298,9 @@ export const AdminDashboard: React.FC = () => {
               size="small"
               value={usersSearch}
               onChange={(e) => setUsersSearch(e.target.value)}
-              onKeyDown={(e) => { if (e.key === 'Enter') fetchUsers(1, usersSearch); }}
+              onKeyDown={(e) => {
+                if (e.key === 'Enter') fetchUsers(1, usersSearch);
+              }}
               placeholder="Search by name or email..."
               sx={{ flexGrow: 1, maxWidth: 400 }}
             />
@@ -316,8 +309,7 @@ export const AdminDashboard: React.FC = () => {
             </Button>
             <Box sx={{ flexGrow: 1 }} />
             <Button
-              variant="contained"
-              color="secondary"
+              variant="outlined"
               onClick={() => {
                 setCreateOpen(true);
                 setCreateError(null);
@@ -341,7 +333,9 @@ export const AdminDashboard: React.FC = () => {
           </Box>
 
           {loading ? (
-            <Box display="flex" justifyContent="center" p={4}><CircularProgress /></Box>
+            <Box display="flex" justifyContent="center" p={4}>
+              <CircularProgress />
+            </Box>
           ) : (
             <>
               <TableContainer component={Paper}>
@@ -367,12 +361,13 @@ export const AdminDashboard: React.FC = () => {
                           <FormControl size="small" sx={{ minWidth: 140 }}>
                             <Select
                               value={u.role}
-                              onChange={(e) => handleRoleChange(u.id, e.target.value as string)}
+                              onChange={(e) => handleRoleChange(u.id, e.target.value as Role)}
                             >
-                              <MenuItem value="STUDENT">Student</MenuItem>
-                              <MenuItem value="FACULTY">Faculty</MenuItem>
-                              <MenuItem value="HOD">Head of Department (HOD)</MenuItem>
-                              <MenuItem value="ADMIN">Administrator</MenuItem>
+                              {USER_ROLE_OPTIONS.map((opt) => (
+                                <MenuItem key={opt.value} value={opt.value}>
+                                  {opt.label}
+                                </MenuItem>
+                              ))}
                             </Select>
                           </FormControl>
                         </TableCell>
@@ -394,29 +389,12 @@ export const AdminDashboard: React.FC = () => {
                 </Table>
               </TableContainer>
 
-              {usersTotal > limit && (
-                <Box display="flex" justifyContent="center" mt={3} gap={1}>
-                  <Button
-                    variant="outlined"
-                    disabled={usersPage <= 1}
-                    onClick={() => fetchUsers(usersPage - 1, usersSearch)}
-                  >
-                    Previous
-                  </Button>
-                  <Box display="flex" alignItems="center" px={2}>
-                    <Typography variant="body2" sx={{ fontWeight: 'bold' }}>
-                      Page {usersPage} of {Math.ceil(usersTotal / limit)}
-                    </Typography>
-                  </Box>
-                  <Button
-                    variant="outlined"
-                    disabled={usersPage >= Math.ceil(usersTotal / limit)}
-                    onClick={() => fetchUsers(usersPage + 1, usersSearch)}
-                  >
-                    Next
-                  </Button>
-                </Box>
-              )}
+              <PaginationBar
+                page={usersPage}
+                total={usersTotal}
+                limit={ITEMS_PER_PAGE}
+                onPageChange={(nextPage) => fetchUsers(nextPage, usersSearch)}
+              />
             </>
           )}
         </Box>
@@ -425,7 +403,9 @@ export const AdminDashboard: React.FC = () => {
       {tabIndex === 1 && (
         <Box>
           {loading ? (
-            <Box display="flex" justifyContent="center" p={4}><CircularProgress /></Box>
+            <Box display="flex" justifyContent="center" p={4}>
+              <CircularProgress />
+            </Box>
           ) : (
             <>
               <TableContainer component={Paper}>
@@ -448,11 +428,27 @@ export const AdminDashboard: React.FC = () => {
                         </TableCell>
                         <TableCell>{log.user?.name || 'System / Anonymous'}</TableCell>
                         <TableCell>
-                          <Chip label={log.action} size="small" color={getActionColor(log.action) as any} sx={{ fontWeight: 600 }} />
+                          <Chip
+                            label={formatStatus(log.action)}
+                            size="small"
+                            color={getActionColor(log.action)}
+                            sx={{ fontWeight: 600 }}
+                          />
                         </TableCell>
                         <TableCell>{log.entityType}</TableCell>
-                        <TableCell sx={{ fontFamily: 'monospace', fontSize: '0.75rem' }}>{log.entityId || 'N/A'}</TableCell>
-                        <TableCell sx={{ fontFamily: 'monospace', fontSize: '0.75rem', maxWidth: 300, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
+                        <TableCell sx={{ fontFamily: 'monospace', fontSize: '0.75rem' }}>
+                          {log.entityId || 'N/A'}
+                        </TableCell>
+                        <TableCell
+                          sx={{
+                            fontFamily: 'monospace',
+                            fontSize: '0.75rem',
+                            maxWidth: 300,
+                            overflow: 'hidden',
+                            textOverflow: 'ellipsis',
+                            whiteSpace: 'nowrap',
+                          }}
+                        >
                           {log.metadata ? JSON.stringify(log.metadata) : 'None'}
                         </TableCell>
                       </TableRow>
@@ -461,29 +457,12 @@ export const AdminDashboard: React.FC = () => {
                 </Table>
               </TableContainer>
 
-              {logsTotal > limit && (
-                <Box display="flex" justifyContent="center" mt={3} gap={1}>
-                  <Button
-                    variant="outlined"
-                    disabled={logsPage <= 1}
-                    onClick={() => fetchLogs(logsPage - 1)}
-                  >
-                    Previous
-                  </Button>
-                  <Box display="flex" alignItems="center" px={2}>
-                    <Typography variant="body2" sx={{ fontWeight: 'bold' }}>
-                      Page {logsPage} of {Math.ceil(logsTotal / limit)}
-                    </Typography>
-                  </Box>
-                  <Button
-                    variant="outlined"
-                    disabled={logsPage >= Math.ceil(logsTotal / limit)}
-                    onClick={() => fetchLogs(logsPage + 1)}
-                  >
-                    Next
-                  </Button>
-                </Box>
-              )}
+              <PaginationBar
+                page={logsPage}
+                total={logsTotal}
+                limit={ITEMS_PER_PAGE}
+                onPageChange={fetchLogs}
+              />
             </>
           )}
         </Box>
@@ -492,22 +471,21 @@ export const AdminDashboard: React.FC = () => {
       {tabIndex === 2 && (
         <Box>
           {statsLoading ? (
-            <Box display="flex" justifyContent="center" p={4}><CircularProgress /></Box>
+            <Box display="flex" justifyContent="center" p={4}>
+              <CircularProgress />
+            </Box>
           ) : !stats ? (
             <Alert severity="warning">No statistical data found.</Alert>
           ) : (
             <Grid container spacing={3}>
-              <Grid item xs={12} sm={6} md={3}>
-                <Card sx={{
-                  borderLeft: '4px solid #3b82f6',
-                  borderRadius: 3,
-                  transition: 'transform 0.2s ease-in-out',
-                  '&:hover': { transform: 'translateY(-4px)' }
-                }}>
+              <Grid item xs={12} sm={6} md={3} sx={{ display: 'flex' }}>
+                <Card sx={{ width: '100%', borderLeft: '4px solid', borderLeftColor: 'primary.main' }}>
                   <CardContent>
                     <Box display="flex" justifyContent="space-between" alignItems="start" mb={2}>
-                      <Typography color="text.secondary" variant="subtitle2" sx={{ fontWeight: 600 }}>Total Registered Users</Typography>
-                      <PeopleIcon sx={{ color: '#3b82f6', opacity: 0.8 }} />
+                      <Typography color="text.secondary" variant="subtitle2" sx={{ fontWeight: 600 }}>
+                        Total Registered Users
+                      </Typography>
+                      <PeopleIcon color="primary" />
                     </Box>
                     <Typography variant="h3" sx={{ fontWeight: 'bold', mb: 1, letterSpacing: '-0.02em' }}>
                       {stats.users.total}
@@ -528,17 +506,14 @@ export const AdminDashboard: React.FC = () => {
                 </Card>
               </Grid>
 
-              <Grid item xs={12} sm={6} md={3}>
-                <Card sx={{
-                  borderLeft: '4px solid #10b981',
-                  borderRadius: 3,
-                  transition: 'transform 0.2s ease-in-out',
-                  '&:hover': { transform: 'translateY(-4px)' }
-                }}>
+              <Grid item xs={12} sm={6} md={3} sx={{ display: 'flex' }}>
+                <Card sx={{ width: '100%', borderLeft: '4px solid', borderLeftColor: 'success.main' }}>
                   <CardContent>
                     <Box display="flex" justifyContent="space-between" alignItems="start" mb={2}>
-                      <Typography color="text.secondary" variant="subtitle2" sx={{ fontWeight: 600 }}>Event Catalog Metrics</Typography>
-                      <EventIcon sx={{ color: '#10b981', opacity: 0.8 }} />
+                      <Typography color="text.secondary" variant="subtitle2" sx={{ fontWeight: 600 }}>
+                        Event Catalog Metrics
+                      </Typography>
+                      <EventIcon color="success" />
                     </Box>
                     <Typography variant="h3" sx={{ fontWeight: 'bold', mb: 1, letterSpacing: '-0.02em' }}>
                       {stats.events.total}
@@ -559,17 +534,14 @@ export const AdminDashboard: React.FC = () => {
                 </Card>
               </Grid>
 
-              <Grid item xs={12} sm={6} md={3}>
-                <Card sx={{
-                  borderLeft: '4px solid #f59e0b',
-                  borderRadius: 3,
-                  transition: 'transform 0.2s ease-in-out',
-                  '&:hover': { transform: 'translateY(-4px)' }
-                }}>
+              <Grid item xs={12} sm={6} md={3} sx={{ display: 'flex' }}>
+                <Card sx={{ width: '100%', borderLeft: '4px solid', borderLeftColor: 'warning.main' }}>
                   <CardContent>
                     <Box display="flex" justifyContent="space-between" alignItems="start" mb={2}>
-                      <Typography color="text.secondary" variant="subtitle2" sx={{ fontWeight: 600 }}>Student Registrations</Typography>
-                      <AssignmentIcon sx={{ color: '#f59e0b', opacity: 0.8 }} />
+                      <Typography color="text.secondary" variant="subtitle2" sx={{ fontWeight: 600 }}>
+                        Student Registrations
+                      </Typography>
+                      <AssignmentIcon color="warning" />
                     </Box>
                     <Typography variant="h3" sx={{ fontWeight: 'bold', mb: 1, letterSpacing: '-0.02em' }}>
                       {stats.registrations.total}
@@ -590,17 +562,14 @@ export const AdminDashboard: React.FC = () => {
                 </Card>
               </Grid>
 
-              <Grid item xs={12} sm={6} md={3}>
-                <Card sx={{
-                  borderLeft: '4px solid #ec4899',
-                  borderRadius: 3,
-                  transition: 'transform 0.2s ease-in-out',
-                  '&:hover': { transform: 'translateY(-4px)' }
-                }}>
+              <Grid item xs={12} sm={6} md={3} sx={{ display: 'flex' }}>
+                <Card sx={{ width: '100%', borderLeft: '4px solid', borderLeftColor: 'error.main' }}>
                   <CardContent>
                     <Box display="flex" justifyContent="space-between" alignItems="start" mb={2}>
-                      <Typography color="text.secondary" variant="subtitle2" sx={{ fontWeight: 600 }}>Attendance Records</Typography>
-                      <QrCodeIcon sx={{ color: '#ec4899', opacity: 0.8 }} />
+                      <Typography color="text.secondary" variant="subtitle2" sx={{ fontWeight: 600 }}>
+                        Attendance Records
+                      </Typography>
+                      <QrCodeIcon color="error" />
                     </Box>
                     <Typography variant="h3" sx={{ fontWeight: 'bold', mb: 1, letterSpacing: '-0.02em' }}>
                       {stats.attendance.scans}
@@ -609,15 +578,14 @@ export const AdminDashboard: React.FC = () => {
                       Verified Check-ins: <strong>{stats.attendance.scans}</strong>
                     </Typography>
                     <Typography variant="body2" color="text.secondary" sx={{ mt: 2 }}>
-                      System Audit Trails: <strong>{logsTotal} logs</strong>
+                      System Audit Trails: <strong>{stats.auditLogs ?? logsTotal} logs</strong>
                     </Typography>
                   </CardContent>
                 </Card>
               </Grid>
 
-              {/* Graphical Visualizations */}
               <Grid item xs={12} md={6}>
-                <Card sx={{ border: '1px solid', borderColor: 'divider', borderRadius: 3 }}>
+                <Card>
                   <CardContent>
                     <Typography variant="h6" sx={{ fontWeight: 'bold', mb: 2 }}>
                       User Role Distribution
@@ -637,10 +605,10 @@ export const AdminDashboard: React.FC = () => {
                             labelLine={false}
                             label={({ name, percent }) => `${name} (${((percent || 0) * 100).toFixed(0)}%)`}
                             outerRadius={80}
-                            fill="#8884d8"
+                            fill={theme.palette.primary.main}
                             dataKey="value"
                           >
-                            {['#0088FE', '#00C49F', '#FFBB28', '#FF8042'].map((color, index) => (
+                            {roleChartColors.map((color, index) => (
                               <Cell key={`cell-${index}`} fill={color} />
                             ))}
                           </Pie>
@@ -654,25 +622,27 @@ export const AdminDashboard: React.FC = () => {
               </Grid>
 
               <Grid item xs={12} md={6}>
-                <Card sx={{ border: '1px solid', borderColor: 'divider', borderRadius: 3 }}>
+                <Card>
                   <CardContent>
                     <Typography variant="h6" sx={{ fontWeight: 'bold', mb: 2 }}>
                       Registration Status Summary
                     </Typography>
                     <Box height={300}>
                       <ResponsiveContainer width="100%" height="100%">
-                        <BarChart data={[
-                          { name: 'Active', count: stats.registrations.active },
-                          { name: 'Pending', count: stats.registrations.pending },
-                          { name: 'Waitlisted', count: stats.registrations.waitlisted },
-                          { name: 'Cancelled', count: stats.registrations.cancelled },
-                        ]}>
+                        <BarChart
+                          data={[
+                            { name: 'Active', count: stats.registrations.active },
+                            { name: 'Pending', count: stats.registrations.pending },
+                            { name: 'Waitlisted', count: stats.registrations.waitlisted },
+                            { name: 'Cancelled', count: stats.registrations.cancelled },
+                          ]}
+                        >
                           <CartesianGrid strokeDasharray="3 3" />
                           <XAxis dataKey="name" />
                           <YAxis allowDecimals={false} />
                           <ChartTooltip />
                           <Legend />
-                          <Bar dataKey="count" name="Registrations" fill="#00C49F" />
+                          <Bar dataKey="count" name="Registrations" fill={theme.palette.success.main} />
                         </BarChart>
                       </ResponsiveContainer>
                     </Box>
@@ -683,7 +653,7 @@ export const AdminDashboard: React.FC = () => {
           )}
         </Box>
       )}
-      {/* Create User Dialog */}
+
       <Dialog open={createOpen} onClose={() => setCreateOpen(false)} maxWidth="sm" fullWidth>
         <DialogTitle sx={{ fontWeight: 'bold' }}>Create New User Account</DialogTitle>
         <form onSubmit={handleCreateUser}>
@@ -724,12 +694,13 @@ export const AdminDashboard: React.FC = () => {
                 labelId="role-select-label"
                 value={createRole}
                 label="System Role"
-                onChange={(e) => setCreateRole(e.target.value as string)}
+                onChange={(e) => setCreateRole(e.target.value as Role)}
               >
-                <MenuItem value="STUDENT">Student</MenuItem>
-                <MenuItem value="FACULTY">Faculty</MenuItem>
-                <MenuItem value="HOD">Head of Department (HOD)</MenuItem>
-                <MenuItem value="ADMIN">Administrator</MenuItem>
+                {USER_ROLE_OPTIONS.map((opt) => (
+                  <MenuItem key={opt.value} value={opt.value}>
+                    {opt.label}
+                  </MenuItem>
+                ))}
               </Select>
             </FormControl>
 
@@ -744,15 +715,8 @@ export const AdminDashboard: React.FC = () => {
                 />
                 <TextField
                   fullWidth
-                  label="Department"
-                  margin="dense"
-                  value={createDepartment}
-                  onChange={(e) => setCreateDepartment(e.target.value)}
-                />
-                <TextField
-                  fullWidth
                   label="Class"
-                  placeholder="e.g. III CSE"
+                  placeholder="e.g. CSE-A"
                   margin="dense"
                   value={createClass}
                   onChange={(e) => setCreateClass(e.target.value)}
@@ -768,7 +732,7 @@ export const AdminDashboard: React.FC = () => {
               </>
             )}
 
-            {(createRole === 'FACULTY' || createRole === 'HOD') && (
+            {createRole !== 'ADMIN' && (
               <TextField
                 fullWidth
                 label="Department"
@@ -787,7 +751,6 @@ export const AdminDashboard: React.FC = () => {
         </form>
       </Dialog>
 
-      {/* Bulk Import Dialog */}
       <Dialog open={importOpen} onClose={() => setImportOpen(false)} maxWidth="sm" fullWidth>
         <DialogTitle sx={{ fontWeight: 'bold' }}>Bulk Import Users via CSV</DialogTitle>
         <form onSubmit={handleBulkImport}>
@@ -814,7 +777,11 @@ export const AdminDashboard: React.FC = () => {
                 type="file"
                 accept=".csv"
                 hidden
-                onChange={handleFileChange}
+                onChange={(e) => {
+                  if (e.target.files && e.target.files.length > 0) {
+                    setImportFile(e.target.files[0]);
+                  }
+                }}
               />
             </Button>
           </DialogContent>

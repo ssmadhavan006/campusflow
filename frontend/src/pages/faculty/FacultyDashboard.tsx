@@ -1,9 +1,11 @@
 import React, { useState, useEffect } from 'react';
 import { api } from '../../services/api';
-import { useAuth } from '../../context/AuthContext';
 import { usePageMeta } from '../../hooks/usePageMeta';
-import { ConfirmationDialog } from '../../components/common/ConfirmationDialog';
-import { Snackbar } from '@mui/material';
+import { EventSummary, RegistrantItem } from '../../types/domain';
+import { downloadProtectedFile } from '../../utils/download';
+import { getErrorMessage } from '../../utils/errors';
+import { formatStatus, getEventStatusColor } from '../../utils/format';
+import { LoadingScreen } from '../../components/common/LoadingScreen';
 import {
   Box,
   Card,
@@ -28,6 +30,7 @@ import {
   TableHead,
   TableRow,
   Paper,
+  Snackbar,
 } from '@mui/material';
 import {
   CheckCircle as ApproveIcon,
@@ -35,40 +38,29 @@ import {
   Assignment as ODIcon,
 } from '@mui/icons-material';
 
-interface Event {
-  id: string;
-  title: string;
-  description: string;
-  date: string;
-  duration: number;
-  location: string;
-  status: string;
-  club: { name: string };
-  organizer: { name: string };
-}
-
 export const FacultyDashboard: React.FC = () => {
   usePageMeta({ title: 'Approvals' });
-  const { user } = useAuth();
-  const [events, setEvents] = useState<Event[]>([]);
+  const [events, setEvents] = useState<EventSummary[]>([]);
   const [loading, setLoading] = useState(true);
   const [tabIndex, setTabIndex] = useState(0);
 
   const [actionOpen, setActionOpen] = useState(false);
-  const [selectedEvent, setSelectedEvent] = useState<Event | null>(null);
+  const [selectedEvent, setSelectedEvent] = useState<EventSummary | null>(null);
   const [comments, setComments] = useState('');
   const [actionLoading, setActionLoading] = useState(false);
   const [alert, setAlert] = useState<{ type: 'success' | 'error'; text: string } | null>(null);
 
-  // Custom Confirmations
-  const [regenerateAllConfirmOpen, setRegenerateAllConfirmOpen] = useState(false);
-  const [regeneratingEventId, setRegeneratingEventId] = useState<string | null>(null);
   const [revokeSingleConfirmOpen, setRevokeSingleConfirmOpen] = useState(false);
   const [revokingVerificationId, setRevokingVerificationId] = useState<string | null>(null);
+  const [revocationReason, setRevocationReason] = useState('');
 
-  // Toast Notification State
   const [toastMessage, setToastMessage] = useState<string | null>(null);
   const [toastSeverity, setToastSeverity] = useState<'success' | 'error'>('success');
+
+  const [odListOpen, setOdListOpen] = useState(false);
+  const [odEvent, setOdEvent] = useState<EventSummary | null>(null);
+  const [odRegistrations, setOdRegistrations] = useState<RegistrantItem[]>([]);
+  const [odListLoading, setOdListLoading] = useState(false);
 
   const triggerToast = (message: string, severity: 'success' | 'error' = 'success') => {
     setToastMessage(message);
@@ -77,10 +69,12 @@ export const FacultyDashboard: React.FC = () => {
 
   const fetchEvents = async () => {
     try {
-      const res = await api.get('/events');
+      const res = await api.get(
+        '/events?status=PENDING_APPROVAL,COMPLETED,ATTENDANCE_VERIFIED,OD_GENERATED&limit=100'
+      );
       setEvents(res.data.data.events);
     } catch (err) {
-      console.error(err);
+      triggerToast(getErrorMessage(err, 'Failed to load events.'), 'error');
     } finally {
       setLoading(false);
     }
@@ -90,7 +84,7 @@ export const FacultyDashboard: React.FC = () => {
     fetchEvents();
   }, []);
 
-  const handleOpenAction = (event: Event) => {
+  const handleOpenAction = (event: EventSummary) => {
     setSelectedEvent(event);
     setComments('');
     setAlert(null);
@@ -109,93 +103,51 @@ export const FacultyDashboard: React.FC = () => {
       });
       setActionOpen(false);
       fetchEvents();
-    } catch (err: any) {
-      setAlert({ type: 'error', text: err.response?.data?.message || 'Failed to submit review.' });
+    } catch (err) {
+      setAlert({ type: 'error', text: getErrorMessage(err, 'Failed to submit review.') });
     } finally {
       setActionLoading(false);
     }
   };
 
-  const handleApproveOD = async (event: Event) => {
+  const handleApproveOD = async (event: EventSummary) => {
     setLoading(true);
     try {
-      await api.post(`/od/approve-event/${event.id}`);
+      await api.post(`/od/approve-event/${event.id}`, undefined, { timeout: 60000 });
       fetchEvents();
       triggerToast('On-Duty letters approved successfully.', 'success');
-    } catch (err: any) {
-      triggerToast(err.response?.data?.message || 'Failed to approve OD generation.', 'error');
+    } catch (err) {
+      triggerToast(getErrorMessage(err, 'Failed to approve OD generation.'), 'error');
     } finally {
       setLoading(false);
     }
   };
 
-  const [odListOpen, setOdListOpen] = useState(false);
-  const [odEvent, setOdEvent] = useState<Event | null>(null);
-  const [odRegistrations, setOdRegistrations] = useState<any[]>([]);
-  const [odListLoading, setOdListLoading] = useState(false);
-
-  const handleOpenODList = async (event: Event) => {
+  const handleOpenODList = async (event: EventSummary) => {
     setOdEvent(event);
     setOdListOpen(true);
     setOdListLoading(true);
     try {
       const res = await api.get(`/registrations/event/${event.id}`);
-      const attended = res.data.data.registrations.filter((r: any) => r.attendance);
+      const attended = (res.data.data.registrations as RegistrantItem[]).filter((r) => r.attendance);
       setOdRegistrations(attended);
     } catch (err) {
-      console.error(err);
+      triggerToast(getErrorMessage(err, 'Failed to load attendees.'), 'error');
     } finally {
       setOdListLoading(false);
     }
   };
 
-  const handleRegenerateEventOD = (eventId: string) => {
-    setRegeneratingEventId(eventId);
-    setRegenerateAllConfirmOpen(true);
-  };
-
-  const executeRegenerateEventOD = async () => {
-    if (!regeneratingEventId) return;
-    setRegenerateAllConfirmOpen(false);
-    setLoading(true);
-    try {
-      await api.post(`/od/event/${regeneratingEventId}/regenerate`);
-      triggerToast('All OD letters regenerated successfully.', 'success');
-      if (odEvent) {
-        handleOpenODList(odEvent);
-      }
-    } catch (err: any) {
-      triggerToast(err.response?.data?.message || 'Failed to regenerate OD letters.', 'error');
-    } finally {
-      setLoading(false);
-      setRegeneratingEventId(null);
-    }
-  };
-
-  const handleRegenerateSingleOD = async (verificationId: string) => {
-    try {
-      await api.post(`/od/regenerate/${verificationId}`);
-      triggerToast('OD letter regenerated successfully.', 'success');
-      if (odEvent) handleOpenODList(odEvent);
-    } catch (err: any) {
-      triggerToast(err.response?.data?.message || 'Failed to regenerate OD letter.', 'error');
-    }
-  };
-
-  const handleRevokeSingleOD = (verificationId: string) => {
-    setRevokingVerificationId(verificationId);
-    setRevokeSingleConfirmOpen(true);
-  };
-
   const executeRevokeSingleOD = async () => {
-    if (!revokingVerificationId) return;
+    if (!revokingVerificationId || revocationReason.trim().length < 3) return;
     setRevokeSingleConfirmOpen(false);
     try {
-      await api.post(`/od/revoke/${revokingVerificationId}`);
+      await api.post(`/od/revoke/${revokingVerificationId}`, { reason: revocationReason.trim() });
       triggerToast('OD letter revoked successfully.', 'success');
+      setRevocationReason('');
       if (odEvent) handleOpenODList(odEvent);
-    } catch (err: any) {
-      triggerToast(err.response?.data?.message || 'Failed to revoke OD letter.', 'error');
+    } catch (err) {
+      triggerToast(getErrorMessage(err, 'Failed to revoke OD letter.'), 'error');
     } finally {
       setRevokingVerificationId(null);
     }
@@ -203,42 +155,35 @@ export const FacultyDashboard: React.FC = () => {
 
   const handleDownloadOD = async (verificationId: string, studentName: string) => {
     try {
-      const res = await api.get(`/od/download/${verificationId}`, {
-        responseType: 'blob',
-      });
-      const url = window.URL.createObjectURL(new Blob([res.data]));
-      const link = document.createElement('a');
-      link.href = url;
-      link.setAttribute('download', `OD_${studentName.replace(/\s+/g, '_')}.pdf`);
-      document.body.appendChild(link);
-      link.click();
-      link.remove();
-      window.URL.revokeObjectURL(url);
+      await downloadProtectedFile(
+        `/od/download/${verificationId}`,
+        `OD_${studentName.replace(/\s+/g, '_')}.pdf`
+      );
     } catch (err) {
-      console.error(err);
-      triggerToast('Failed to download OD letter.', 'error');
+      triggerToast(getErrorMessage(err, 'Failed to download OD letter.'), 'error');
     }
   };
 
   const pendingApprovalEvents = events.filter((e) => e.status === 'PENDING_APPROVAL');
-  const pendingODEvents = events.filter((e) => e.status === 'ATTENDANCE_VERIFIED' || e.status === 'COMPLETED');
+  const pendingODEvents = events.filter(
+    (e) =>
+      e.status === 'ATTENDANCE_VERIFIED' ||
+      e.status === 'COMPLETED' ||
+      e.status === 'OD_GENERATED'
+  );
 
   if (loading) {
-    return (
-      <Box display="flex" justifyContent="center" alignItems="center" minHeight="50vh">
-        <CircularProgress />
-      </Box>
-    );
+    return <LoadingScreen />;
   }
 
   return (
     <Box>
       <Box mb={4}>
-        <Typography variant="h4" sx={{ fontWeight: 'bold', mb: 1 }}>
-          Faculty Coordinator Dashboard
+        <Typography variant="h4" sx={{ mb: 0.75 }}>
+          Department Approvals & On-Duty
         </Typography>
         <Typography variant="body2" color="text.secondary">
-          Review and approve submitted draft events or approve OD generation requests for completed events.
+          Review submitted events and approve On-Duty letters for your department.
         </Typography>
       </Box>
 
@@ -260,13 +205,21 @@ export const FacultyDashboard: React.FC = () => {
               {pendingApprovalEvents.map((event) => (
                 <Grid item xs={12} key={event.id}>
                   <Card>
-                    <CardContent sx={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: 2 }}>
+                    <CardContent
+                      sx={{
+                        display: 'flex',
+                        justifyContent: 'space-between',
+                        alignItems: 'center',
+                        flexWrap: 'wrap',
+                        gap: 2,
+                      }}
+                    >
                       <Box>
                         <Typography variant="h6" sx={{ fontWeight: 'bold', mb: 0.5 }}>
                           {event.title}
                         </Typography>
                         <Typography variant="body2" color="text.secondary" paragraph sx={{ mb: 1 }}>
-                          Club: {event.club.name} | Organizer: {event.organizer.name}
+                          Department: {event.club.name} | Organizer: {event.organizer.name}
                         </Typography>
                         <Typography variant="body2" color="text.secondary">
                           Date: {new Date(event.date).toLocaleString()} | Venue: {event.location}
@@ -300,44 +253,42 @@ export const FacultyDashboard: React.FC = () => {
               {pendingODEvents.map((event) => (
                 <Grid item xs={12} key={event.id}>
                   <Card>
-                    <CardContent sx={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: 2 }}>
+                    <CardContent
+                      sx={{
+                        display: 'flex',
+                        justifyContent: 'space-between',
+                        alignItems: 'center',
+                        flexWrap: 'wrap',
+                        gap: 2,
+                      }}
+                    >
                       <Box>
                         <Box display="flex" alignItems="center" gap={1.5} mb={0.5}>
-                          <Typography variant="h6" sx={{ fontWeight: 'bold' }}>
+                          <Typography variant="h6">
                             {event.title}
                           </Typography>
-                          <Chip label={event.status} color="secondary" size="small" />
+                          <Chip label={formatStatus(event.status)} color={getEventStatusColor(event.status)} size="small" />
                         </Box>
                         <Typography variant="body2" color="text.secondary" paragraph sx={{ mb: 1 }}>
-                          Club: {event.club.name} | Organizer: {event.organizer.name}
+                          Department: {event.club.name} | Organizer: {event.organizer.name}
                         </Typography>
                         <Typography variant="body2" color="text.secondary">
                           Date: {new Date(event.date).toLocaleDateString()} | Duration: {event.duration} minutes
                         </Typography>
                       </Box>
                       <Box display="flex" gap={1}>
-                        {event.status === 'COMPLETED' ? (
-                          <>
-                            <Button
-                              variant="contained"
-                              color="primary"
-                              startIcon={<ODIcon />}
-                              onClick={() => handleOpenODList(event)}
-                            >
-                              Manage OD Letters
-                            </Button>
-                            <Button
-                              variant="outlined"
-                              color="secondary"
-                              onClick={() => handleRegenerateEventOD(event.id)}
-                            >
-                              Regenerate All
-                            </Button>
-                          </>
+                        {event.status === 'OD_GENERATED' ? (
+                          <Button
+                            variant="contained"
+                            color="primary"
+                            startIcon={<ODIcon />}
+                            onClick={() => handleOpenODList(event)}
+                          >
+                            Manage OD Letters
+                          </Button>
                         ) : (
                           <Button
                             variant="contained"
-                            color="success"
                             startIcon={<ODIcon />}
                             onClick={() => handleApproveOD(event)}
                           >
@@ -355,9 +306,7 @@ export const FacultyDashboard: React.FC = () => {
       )}
 
       <Dialog open={actionOpen} onClose={() => setActionOpen(false)} maxWidth="sm" fullWidth>
-        <DialogTitle sx={{ fontWeight: 'bold' }}>
-          Review Event: {selectedEvent?.title}
-        </DialogTitle>
+        <DialogTitle sx={{ fontWeight: 'bold' }}>Review Event: {selectedEvent?.title}</DialogTitle>
         <DialogContent>
           <Typography variant="subtitle2" sx={{ fontWeight: 'bold', mt: 1 }}>
             Description
@@ -405,7 +354,7 @@ export const FacultyDashboard: React.FC = () => {
         </DialogActions>
       </Dialog>
 
-      <Dialog open={odListOpen} onClose={() => setOdListOpen(false)} maxWidth="md" fullWidth>
+      <Dialog open={odListOpen} onClose={() => setOdListOpen(false)} maxWidth="lg" fullWidth>
         <DialogTitle sx={{ fontWeight: 'bold' }}>
           On-Duty Letter Management - {odEvent?.title}
         </DialogTitle>
@@ -423,8 +372,7 @@ export const FacultyDashboard: React.FC = () => {
               <Table size="small">
                 <TableHead>
                   <TableRow>
-                    <TableCell sx={{ fontWeight: 'bold' }}>Student Name</TableCell>
-                    <TableCell sx={{ fontWeight: 'bold' }}>Email</TableCell>
+                    <TableCell sx={{ fontWeight: 'bold' }}>Student</TableCell>
                     <TableCell sx={{ fontWeight: 'bold' }}>Roll Number</TableCell>
                     <TableCell sx={{ fontWeight: 'bold' }}>Verification ID</TableCell>
                     <TableCell sx={{ fontWeight: 'bold' }}>OD Status</TableCell>
@@ -436,8 +384,14 @@ export const FacultyDashboard: React.FC = () => {
                     const od = reg.odLetter;
                     return (
                       <TableRow key={reg.id}>
-                        <TableCell>{reg.student.name}</TableCell>
-                        <TableCell>{reg.student.email}</TableCell>
+                        <TableCell>
+                          <Typography variant="body2" sx={{ fontWeight: 600 }}>
+                            {reg.student.name}
+                          </Typography>
+                          <Typography variant="caption" color="text.secondary">
+                            {reg.student.email}
+                          </Typography>
+                        </TableCell>
                         <TableCell>{reg.student.rollNumber || 'N/A'}</TableCell>
                         <TableCell>
                           {od ? (
@@ -470,32 +424,24 @@ export const FacultyDashboard: React.FC = () => {
                                 Download
                               </Button>
                             )}
-                            {od ? (
-                              <>
-                                <Button
-                                  size="small"
-                                  variant="outlined"
-                                  color="secondary"
-                                  onClick={() => handleRegenerateSingleOD(od.verificationId)}
-                                >
-                                  Regenerate
-                                </Button>
-                                {!od.revoked && (user?.role === 'HOD' || user?.role === 'ADMIN') && (
-                                  <Button
-                                    size="small"
-                                    variant="outlined"
-                                    color="error"
-                                    onClick={() => handleRevokeSingleOD(od.verificationId)}
-                                  >
-                                    Revoke
-                                  </Button>
-                                )}
-                              </>
-                            ) : (
+                            {od && !od.revoked ? (
+                              <Button
+                                size="small"
+                                variant="outlined"
+                                color="error"
+                                onClick={() => {
+                                  setRevokingVerificationId(od.verificationId);
+                                  setRevocationReason('');
+                                  setRevokeSingleConfirmOpen(true);
+                                }}
+                              >
+                                Revoke
+                              </Button>
+                            ) : !od ? (
                               <Typography variant="caption" color="text.secondary">
                                 No Actions
                               </Typography>
-                            )}
+                            ) : null}
                           </Box>
                         </TableCell>
                       </TableRow>
@@ -511,39 +457,57 @@ export const FacultyDashboard: React.FC = () => {
         </DialogActions>
       </Dialog>
 
-      {/* Confirmation Dialogs */}
-      <ConfirmationDialog
-        open={regenerateAllConfirmOpen}
-        title="Regenerate All OD Letters"
-        message="Are you sure you want to regenerate all On-Duty letters for this event?"
-        onConfirm={executeRegenerateEventOD}
-        onCancel={() => {
-          setRegenerateAllConfirmOpen(false);
-          setRegeneratingEventId(null);
-        }}
-        severity="warning"
-        confirmText="Regenerate All"
-      />
-
-      <ConfirmationDialog
+      <Dialog
         open={revokeSingleConfirmOpen}
-        title="Revoke OD Letter"
-        message="Are you sure you want to revoke this student's OD letter?"
-        onConfirm={executeRevokeSingleOD}
-        onCancel={() => {
+        onClose={() => {
           setRevokeSingleConfirmOpen(false);
           setRevokingVerificationId(null);
         }}
-        severity="error"
-        confirmText="Revoke OD"
-      />
+        maxWidth="xs"
+        fullWidth
+      >
+        <DialogTitle>Revoke On-Duty Letter</DialogTitle>
+        <DialogContent>
+          <Typography variant="body2" color="text.secondary" sx={{ mb: 2 }}>
+            Provide a plain-text reason for revoking this letter. This reason appears on the public verification page.
+          </Typography>
+          <TextField
+            fullWidth
+            label="Revocation reason"
+            required
+            multiline
+            rows={2}
+            value={revocationReason}
+            onChange={(e) => setRevocationReason(e.target.value)}
+            inputProps={{ maxLength: 200 }}
+            helperText={`${revocationReason.trim().length} / 200 characters (min 3)`}
+          />
+        </DialogContent>
+        <DialogActions>
+          <Button
+            onClick={() => {
+              setRevokeSingleConfirmOpen(false);
+              setRevokingVerificationId(null);
+            }}
+          >
+            Cancel
+          </Button>
+          <Button
+            variant="contained"
+            color="error"
+            onClick={executeRevokeSingleOD}
+            disabled={revocationReason.trim().length < 3}
+          >
+            Revoke OD
+          </Button>
+        </DialogActions>
+      </Dialog>
 
-      {/* Toast Notification */}
       <Snackbar
         open={!!toastMessage}
         autoHideDuration={4000}
         onClose={() => setToastMessage(null)}
-        anchorOrigin={{ vertical: 'top', horizontal: 'right' }}
+        anchorOrigin={{ vertical: 'bottom', horizontal: 'right' }}
       >
         <Alert onClose={() => setToastMessage(null)} severity={toastSeverity} sx={{ width: '100%' }}>
           {toastMessage}

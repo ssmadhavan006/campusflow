@@ -1,19 +1,26 @@
 import React, { useEffect, useState } from 'react';
 import { useParams, Link } from 'react-router-dom';
-import axios from 'axios';
-import { Box, Container, Typography, CircularProgress, Divider, Chip, Button } from '@mui/material';
+import { Box, Container, Typography, Divider, Chip, Button } from '@mui/material';
 import {
   CheckCircleOutline as ValidIcon,
   HighlightOff as InvalidIcon,
   ErrorOutline as NotFoundIcon,
 } from '@mui/icons-material';
-import { colors, radii, spacing, type as type_ } from '../theme/tokens';
+import { publicApi } from '../services/api';
+import { isNotFoundError } from '../utils/errors';
+import { radii, spacing, type as type_ } from '../theme/tokens';
 import { usePageMeta } from '../hooks/usePageMeta';
+import { GlobalNavBar } from '../components/common/GlobalNavBar';
+import { LoadingScreen } from '../components/common/LoadingScreen';
 
 interface VerifiedLetter {
   valid: boolean;
   revoked: boolean;
   verificationId: string;
+  referenceNumber?: string | null;
+  academicTerm?: string | null;
+  revocationReason?: string | null;
+  revokedAt?: string | null;
   studentName: string;
   department: string | null;
   eventTitle: string;
@@ -32,11 +39,7 @@ type State =
   | { kind: 'error'; message: string };
 
 /**
- * Public verification of a printed On-Duty letter.
- *
- * The audience is a professor holding a piece of paper, who is not signed in and never
- * will be — so this page is deliberately outside the authenticated shell, renders the
- * verdict above everything else, and asks nothing of the reader.
+ * Public verification of a printed On-Duty letter for readers without an account.
  */
 export const VerifyOD: React.FC = () => {
   const { verificationId } = useParams<{ verificationId: string }>();
@@ -44,7 +47,8 @@ export const VerifyOD: React.FC = () => {
 
   usePageMeta({
     title: 'Verify On-Duty Letter',
-    description: 'Confirm whether a printed CampusFlow On-Duty letter is genuine and check if it has been revoked.',
+    description:
+      'Confirm whether a printed CampusFlow On-Duty letter is genuine and check if it has been revoked.',
     og: { title: 'Verify an On-Duty Letter — CampusFlow' },
     canonical: true,
   });
@@ -54,13 +58,11 @@ export const VerifyOD: React.FC = () => {
 
     const load = async () => {
       try {
-        // A bare axios call, not the shared `api` client: that client attaches tokens
-        // and redirects on 401, neither of which belongs on an unauthenticated page.
-        const res = await axios.get(`/api/od/verify/${verificationId}`);
+        const res = await publicApi.get(`/od/verify/${verificationId}`);
         if (!cancelled) setState({ kind: 'found', letter: res.data.data.letter });
-      } catch (err: unknown) {
+      } catch (err) {
         if (cancelled) return;
-        if (axios.isAxiosError(err) && err.response?.status === 404) {
+        if (isNotFoundError(err)) {
           setState({ kind: 'missing' });
         } else {
           setState({
@@ -97,34 +99,10 @@ export const VerifyOD: React.FC = () => {
 
   return (
     <Box sx={{ minHeight: '100vh', bgcolor: 'background.default' }}>
-      {/* The global-nav strip, kept so the page still reads as CampusFlow even though
-          nothing here is signed in. */}
-      <Box
-        sx={{
-          height: 44,
-          bgcolor: colors.surfaceBlack,
-          color: colors.onDark,
-          display: 'flex',
-          alignItems: 'center',
-        }}
-      >
-        <Container maxWidth="md">
-          <Typography
-            component={Link}
-            to="/"
-            sx={{ ...type_.captionStrong, color: colors.onDark, textDecoration: 'none' }}
-          >
-            CampusFlow
-          </Typography>
-        </Container>
-      </Box>
+      <GlobalNavBar position="static" maxWidth="md" />
 
       <Container maxWidth="md" sx={{ py: { xs: 6, md: `${spacing.section}px` } }}>
-        {state.kind === 'loading' && (
-          <Box sx={{ display: 'flex', justifyContent: 'center', py: 10 }}>
-            <CircularProgress size={28} />
-          </Box>
-        )}
+        {state.kind === 'loading' && <LoadingScreen size={28} />}
 
         {state.kind === 'error' && (
           <Box sx={{ textAlign: 'center', py: 8 }}>
@@ -152,8 +130,6 @@ export const VerifyOD: React.FC = () => {
 
         {state.kind === 'found' && (
           <>
-            {/* The verdict, before anything else. This is the only thing most readers
-                need, so it gets the display size and the full-width treatment. */}
             <Box sx={{ textAlign: 'center', mb: 6 }}>
               {state.letter.valid ? (
                 <ValidIcon sx={{ fontSize: 56, color: 'success.main', mb: 2 }} />
@@ -181,6 +157,8 @@ export const VerifyOD: React.FC = () => {
             <Divider />
 
             <Box sx={{ py: 2 }}>
+              {state.letter.referenceNumber && row('Reference number', state.letter.referenceNumber)}
+              {state.letter.academicTerm && row('Academic term', state.letter.academicTerm)}
               {row('Student', state.letter.studentName)}
               {row('Department', state.letter.department || 'Not recorded')}
               {row('Event', state.letter.eventTitle)}
@@ -197,6 +175,8 @@ export const VerifyOD: React.FC = () => {
               )}
               {row('Approved by', state.letter.approvedBy)}
               {row('Approved on', new Date(state.letter.approvedAt).toLocaleString())}
+              {state.letter.revoked && state.letter.revokedAt && row('Revoked on', new Date(state.letter.revokedAt).toLocaleString())}
+              {state.letter.revoked && state.letter.revocationReason && row('Revocation reason', state.letter.revocationReason)}
             </Box>
 
             <Box

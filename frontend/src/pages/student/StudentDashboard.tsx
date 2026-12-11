@@ -3,14 +3,17 @@ import { api } from '../../services/api';
 import { useAuth } from '../../context/AuthContext';
 import { usePageMeta } from '../../hooks/usePageMeta';
 import { Link } from 'react-router-dom';
+import { ODLetterItem, RegistrationItem } from '../../types/domain';
+import { getErrorMessage } from '../../utils/errors';
+import { LoadingScreen } from '../../components/common/LoadingScreen';
 import {
+  Alert,
   Grid,
   Card,
   CardContent,
   Typography,
   Box,
   Button,
-  CircularProgress,
   List,
   ListItem,
   ListItemText,
@@ -36,7 +39,6 @@ interface UpcomingEvent {
   date: string;
   location: string;
   clubName: string;
-  status: string;
 }
 
 export const StudentDashboard: React.FC = () => {
@@ -45,42 +47,40 @@ export const StudentDashboard: React.FC = () => {
   const [stats, setStats] = useState<Stats>({ activeRegs: 0, waitlistedRegs: 0, approvedODs: 0 });
   const [upcoming, setUpcoming] = useState<UpcomingEvent[]>([]);
   const [loading, setLoading] = useState(true);
+  const [error, setError] = useState<string | null>(null);
 
   useEffect(() => {
     const fetchDashboardData = async () => {
       try {
         const [regsRes, odsRes] = await Promise.all([
-          api.get('/registrations/me'),
-          api.get('/od/me'),
+          api.get('/registrations/me?limit=100'),
+          api.get('/od/me?limit=100'),
         ]);
 
-        const regs = regsRes.data.data.registrations;
-        const ods = odsRes.data.data.odLetters;
-
-        const active = regs.filter((r: any) => r.status === 'ACTIVE').length;
-        const waitlisted = regs.filter((r: any) => r.status === 'WAITLISTED').length;
+        const regs: RegistrationItem[] = regsRes.data.data.registrations;
+        const ods: ODLetterItem[] = odsRes.data.data.odLetters;
 
         setStats({
-          activeRegs: active,
-          waitlistedRegs: waitlisted,
-          approvedODs: ods.length,
+          activeRegs: regs.filter((r) => r.status === 'ACTIVE').length,
+          waitlistedRegs: regs.filter((r) => r.status === 'WAITLISTED').length,
+          approvedODs: ods.filter((od) => !od.revoked).length,
         });
 
+        const now = new Date();
         const upcomingEvents = regs
-          .filter((r: any) => r.status === 'ACTIVE' && new Date(r.event.date) > new Date())
-          .map((r: any) => ({
+          .filter((r) => r.status === 'ACTIVE' && new Date(r.event.date) > now)
+          .map((r) => ({
             id: r.event.id,
             title: r.event.title,
             date: r.event.date,
             location: r.event.location,
             clubName: r.event.club.name,
-            status: r.status,
           }))
           .slice(0, 3);
 
         setUpcoming(upcomingEvents);
       } catch (err) {
-        console.error('Failed to fetch dashboard metrics:', err);
+        setError(getErrorMessage(err, 'Failed to load dashboard data.'));
       } finally {
         setLoading(false);
       }
@@ -90,29 +90,31 @@ export const StudentDashboard: React.FC = () => {
   }, []);
 
   if (loading) {
-    return (
-      <Box display="flex" justifyContent="center" alignItems="center" minHeight="50vh">
-        <CircularProgress />
-      </Box>
-    );
+    return <LoadingScreen />;
   }
 
   return (
     <Box>
       <Box mb={4}>
-        <Typography variant="h4" sx={{ fontWeight: 'bold', mb: 1 }}>
-          Welcome back, {user?.name}!
+        <Typography variant="h4" sx={{ mb: 0.75 }}>
+          {user?.name || 'Student Dashboard'}
         </Typography>
         <Typography variant="body2" color="text.secondary">
-          Track your registered events, QR scan status, and download approved OD certificates.
+          Track registered events, QR tickets, and On-Duty certificates.
         </Typography>
       </Box>
+
+      {error && (
+        <Alert severity="error" sx={{ mb: 3 }} onClose={() => setError(null)}>
+          {error}
+        </Alert>
+      )}
 
       <Grid container spacing={3} mb={5}>
         <Grid item xs={12} sm={4}>
           <Card>
             <CardContent sx={{ display: 'flex', alignItems: 'center', gap: 2.5 }}>
-              <Box p={1.5} sx={{ bgcolor: 'rgba(161, 161, 170, 0.15)', borderRadius: 2, color: 'text.primary', display: 'flex' }}>
+              <Box p={1.5} sx={{ bgcolor: 'action.hover', borderRadius: 2, color: 'text.primary', display: 'flex' }}>
                 <ActiveIcon fontSize="large" />
               </Box>
               <Box>
@@ -125,7 +127,7 @@ export const StudentDashboard: React.FC = () => {
         <Grid item xs={12} sm={4}>
           <Card>
             <CardContent sx={{ display: 'flex', alignItems: 'center', gap: 2.5 }}>
-              <Box p={1.5} sx={{ bgcolor: 'rgba(161, 161, 170, 0.15)', borderRadius: 2, color: 'text.primary', display: 'flex' }}>
+              <Box p={1.5} sx={{ bgcolor: 'action.hover', borderRadius: 2, color: 'text.primary', display: 'flex' }}>
                 <WaitIcon fontSize="large" />
               </Box>
               <Box>
@@ -138,7 +140,7 @@ export const StudentDashboard: React.FC = () => {
         <Grid item xs={12} sm={4}>
           <Card>
             <CardContent sx={{ display: 'flex', alignItems: 'center', gap: 2.5 }}>
-              <Box p={1.5} sx={{ bgcolor: 'rgba(16, 185, 129, 0.1)', borderRadius: 2, color: 'success.main', display: 'flex' }}>
+              <Box p={1.5} sx={{ bgcolor: 'action.hover', borderRadius: 2, color: 'success.main', display: 'flex' }}>
                 <ODIcon fontSize="large" />
               </Box>
               <Box>
@@ -186,7 +188,7 @@ export const StudentDashboard: React.FC = () => {
                           secondary={`${event.clubName} | ${new Date(event.date).toLocaleDateString()} at ${event.location}`}
                           primaryTypographyProps={{ fontWeight: 600 }}
                         />
-                        <Chip label="Confirmed" color="success" size="small" />
+                        <Chip label="Active" color="success" size="small" />
                       </ListItem>
                       {index < upcoming.length - 1 && <Divider />}
                     </React.Fragment>

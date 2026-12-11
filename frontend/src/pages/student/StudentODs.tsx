@@ -1,10 +1,14 @@
 import React, { useState, useEffect } from 'react';
 import { api } from '../../services/api';
 import { usePageMeta } from '../../hooks/usePageMeta';
+import { ODLetterItem } from '../../types/domain';
+import { downloadProtectedFile } from '../../utils/download';
+import { getErrorMessage } from '../../utils/errors';
+import { LoadingScreen } from '../../components/common/LoadingScreen';
+import { PaginationBar } from '../../components/common/PaginationBar';
 import {
   Box,
   Typography,
-  CircularProgress,
   Table,
   TableBody,
   TableCell,
@@ -14,40 +18,29 @@ import {
   Paper,
   Button,
   Alert,
+  Chip,
 } from '@mui/material';
 import { GetApp as DownloadIcon } from '@mui/icons-material';
 
-interface ODLetter {
-  id: string;
-  verificationId: string;
-  approvalTimestamp: string;
-  registration: {
-    event: {
-      title: string;
-      date: string;
-      duration: number;
-    };
-  };
-}
+const ODS_PER_PAGE = 5;
 
 export const StudentODs: React.FC = () => {
   usePageMeta({ title: 'My OD Letters' });
-  const [ods, setOds] = useState<ODLetter[]>([]);
+  const [ods, setOds] = useState<ODLetterItem[]>([]);
   const [loading, setLoading] = useState(true);
 
   const [page, setPage] = useState(1);
   const [total, setTotal] = useState(0);
   const [error, setError] = useState<string | null>(null);
-  const limit = 5;
 
   const fetchODs = async (pageVal = 1) => {
     try {
-      const res = await api.get(`/od/me?page=${pageVal}&limit=${limit}`);
+      const res = await api.get(`/od/me?page=${pageVal}&limit=${ODS_PER_PAGE}`);
       setOds(res.data.data.odLetters);
       setTotal(res.data.data.total || 0);
       setPage(res.data.data.page || 1);
     } catch (err) {
-      console.error('Failed to fetch OD letters', err);
+      setError(getErrorMessage(err, 'Failed to fetch OD letters.'));
     } finally {
       setLoading(false);
     }
@@ -60,39 +53,27 @@ export const StudentODs: React.FC = () => {
   const handleDownload = async (verificationId: string, eventTitle: string) => {
     setError(null);
     try {
-      const res = await api.get(`/od/download/${verificationId}`, {
-        responseType: 'blob',
-      });
-      const url = window.URL.createObjectURL(new Blob([res.data]));
-      const link = document.createElement('a');
-      link.href = url;
-      link.setAttribute('download', `OD_${eventTitle.replace(/\s+/g, '_')}.pdf`);
-      document.body.appendChild(link);
-      link.click();
-      link.remove();
-      window.URL.revokeObjectURL(url);
+      await downloadProtectedFile(
+        `/od/download/${verificationId}`,
+        `OD_${eventTitle.replace(/\s+/g, '_')}.pdf`
+      );
     } catch (err) {
-      console.error('Failed to download OD letter', err);
-      setError('Failed to download OD letter. Please try again.');
+      setError(getErrorMessage(err, 'Failed to download OD letter. Please try again.'));
     }
   };
 
   if (loading) {
-    return (
-      <Box display="flex" justifyContent="center" alignItems="center" minHeight="50vh">
-        <CircularProgress />
-      </Box>
-    );
+    return <LoadingScreen />;
   }
 
   return (
     <Box>
       <Box mb={4}>
-        <Typography variant="h4" sx={{ fontWeight: 'bold', mb: 1 }}>
+        <Typography variant="h4" sx={{ mb: 0.75 }}>
           My On-Duty Letters
         </Typography>
         <Typography variant="body2" color="text.secondary">
-          Download authenticated PDF On-Duty credentials for completed events.
+          Download PDF On-Duty credentials for completed events.
         </Typography>
       </Box>
 
@@ -107,12 +88,14 @@ export const StudentODs: React.FC = () => {
           <Table>
             <TableHead>
               <TableRow>
-                <TableCell sx={{ fontWeight: 'bold' }}>Event Name</TableCell>
-                <TableCell sx={{ fontWeight: 'bold' }}>Event Date</TableCell>
-                <TableCell sx={{ fontWeight: 'bold' }}>Duration</TableCell>
-                <TableCell sx={{ fontWeight: 'bold' }}>Verification ID</TableCell>
-                <TableCell sx={{ fontWeight: 'bold' }}>Approval Date</TableCell>
-                <TableCell sx={{ fontWeight: 'bold' }}>Actions</TableCell>
+                <TableCell>Event Name</TableCell>
+                <TableCell>Event Date</TableCell>
+                <TableCell>Duration</TableCell>
+                <TableCell>Reference No</TableCell>
+                <TableCell>Verification ID</TableCell>
+                <TableCell>Approval Date</TableCell>
+                <TableCell>Status</TableCell>
+                <TableCell>Actions</TableCell>
               </TableRow>
             </TableHead>
             <TableBody>
@@ -122,20 +105,43 @@ export const StudentODs: React.FC = () => {
                   <TableCell>{new Date(od.registration.event.date).toLocaleDateString()}</TableCell>
                   <TableCell>{od.registration.event.duration} mins</TableCell>
                   <TableCell>
-                    <Typography color="secondary" sx={{ fontFamily: 'monospace', fontWeight: 'bold' }}>
+                    <Typography variant="body2" sx={{ fontFamily: 'monospace' }}>
+                      {od.referenceNumber || '—'}
+                    </Typography>
+                    {od.academicTerm && (
+                      <Typography variant="caption" color="text.secondary" display="block">
+                        {od.academicTerm}
+                      </Typography>
+                    )}
+                  </TableCell>
+                  <TableCell>
+                    <Typography sx={{ fontFamily: 'monospace' }}>
                       {od.verificationId}
                     </Typography>
                   </TableCell>
                   <TableCell>{new Date(od.approvalTimestamp).toLocaleString()}</TableCell>
                   <TableCell>
-                    <Button
-                      variant="outlined"
+                    <Chip
+                      label={od.revoked ? 'Revoked' : 'Valid'}
+                      color={od.revoked ? 'error' : 'success'}
                       size="small"
-                      startIcon={<DownloadIcon />}
-                      onClick={() => handleDownload(od.verificationId, od.registration.event.title)}
-                    >
-                      Download
-                    </Button>
+                    />
+                  </TableCell>
+                  <TableCell>
+                    {od.revoked ? (
+                      <Typography variant="caption" color="text.secondary">
+                        {od.revocationReason ? `Revoked: ${od.revocationReason}` : 'Revoked'}
+                      </Typography>
+                    ) : (
+                      <Button
+                        variant="outlined"
+                        size="small"
+                        startIcon={<DownloadIcon />}
+                        onClick={() => handleDownload(od.verificationId, od.registration.event.title)}
+                      >
+                        Download
+                      </Button>
+                    )}
                   </TableCell>
                 </TableRow>
               ))}
@@ -144,29 +150,7 @@ export const StudentODs: React.FC = () => {
         </TableContainer>
       )}
 
-      {total > limit && (
-        <Box display="flex" justifyContent="center" mt={4} mb={2} gap={1}>
-          <Button
-            variant="outlined"
-            disabled={page <= 1}
-            onClick={() => fetchODs(page - 1)}
-          >
-            Previous
-          </Button>
-          <Box display="flex" alignItems="center" px={2}>
-            <Typography variant="body2" sx={{ fontWeight: 'bold' }}>
-              Page {page} of {Math.ceil(total / limit)}
-            </Typography>
-          </Box>
-          <Button
-            variant="outlined"
-            disabled={page >= Math.ceil(total / limit)}
-            onClick={() => fetchODs(page + 1)}
-          >
-            Next
-          </Button>
-        </Box>
-      )}
+      <PaginationBar page={page} total={total} limit={ODS_PER_PAGE} onPageChange={fetchODs} />
     </Box>
   );
 };

@@ -1,8 +1,15 @@
 import React, { useState, useEffect } from 'react';
 import { api } from '../../services/api';
 import { usePageMeta } from '../../hooks/usePageMeta';
+import { RegistrationItem } from '../../types/domain';
+import { downloadProtectedFile } from '../../utils/download';
+import { getErrorMessage } from '../../utils/errors';
+import { formatCurrency, formatStatus, getRegistrationStatusColor } from '../../utils/format';
+import { colors } from '../../theme/tokens';
 import { PaymentDialog } from '../../components/common/PaymentDialog';
 import { ConfirmationDialog } from '../../components/common/ConfirmationDialog';
+import { LoadingScreen } from '../../components/common/LoadingScreen';
+import { PaginationBar } from '../../components/common/PaginationBar';
 import {
   Box,
   Card,
@@ -10,7 +17,6 @@ import {
   Typography,
   Button,
   Chip,
-  CircularProgress,
   Dialog,
   DialogTitle,
   DialogContent,
@@ -26,54 +32,25 @@ import {
   Payment as PaymentIcon,
 } from '@mui/icons-material';
 
-interface Registration {
-  id: string;
-  eventId: string;
-  status: string;
-  createdAt: string;
-  event: {
-    title: string;
-    date: string;
-    location: string;
-    isPaid: boolean;
-    price: string;
-    club: { name: string };
-  };
-  payment?: {
-    id: string;
-    status: string;
-    amount: string;
-  };
-  attendance?: {
-    scannedAt: string;
-  };
-  qrToken: string;
-  odLetter?: {
-    id: string;
-    verificationId: string;
-  };
-}
+const REGISTRATIONS_PER_PAGE = 5;
 
 export const StudentRegistrations: React.FC = () => {
   usePageMeta({ title: 'My Registrations' });
-  const [registrations, setRegistrations] = useState<Registration[]>([]);
+  const [registrations, setRegistrations] = useState<RegistrationItem[]>([]);
   const [loading, setLoading] = useState(true);
 
   const [page, setPage] = useState(1);
   const [total, setTotal] = useState(0);
-  const limit = 5;
 
   const [qrOpen, setQrOpen] = useState(false);
   const [activeQrToken, setActiveQrToken] = useState<string | null>(null);
   const [activeEventTitle, setActiveEventTitle] = useState('');
 
-  // Payment Dialog state
   const [paymentOpen, setPaymentOpen] = useState(false);
   const [payingRegId, setPayingRegId] = useState<string | null>(null);
   const [payingAmount, setPayingAmount] = useState<number>(0);
   const [payingEventTitle, setPayingEventTitle] = useState<string>('');
 
-  // Cancel Confirmation state
   const [cancelConfirmOpen, setCancelConfirmOpen] = useState(false);
   const [cancellingRegId, setCancellingRegId] = useState<string | null>(null);
 
@@ -81,12 +58,12 @@ export const StudentRegistrations: React.FC = () => {
 
   const fetchRegistrations = async (pageVal = 1) => {
     try {
-      const res = await api.get(`/registrations/me?page=${pageVal}&limit=${limit}`);
+      const res = await api.get(`/registrations/me?page=${pageVal}&limit=${REGISTRATIONS_PER_PAGE}`);
       setRegistrations(res.data.data.registrations);
       setTotal(res.data.data.total || 0);
       setPage(res.data.data.page || 1);
     } catch (err) {
-      console.error(err);
+      setAlert({ type: 'error', text: getErrorMessage(err, 'Failed to load registrations.') });
     } finally {
       setLoading(false);
     }
@@ -96,11 +73,6 @@ export const StudentRegistrations: React.FC = () => {
     fetchRegistrations(1);
   }, []);
 
-  const handleCancel = (id: string) => {
-    setCancellingRegId(id);
-    setCancelConfirmOpen(true);
-  };
-
   const executeCancel = async () => {
     if (!cancellingRegId) return;
     setCancelConfirmOpen(false);
@@ -109,59 +81,25 @@ export const StudentRegistrations: React.FC = () => {
       await api.put(`/registrations/${cancellingRegId}/cancel`);
       setAlert({ type: 'success', text: 'Registration cancelled successfully.' });
       fetchRegistrations(page);
-    } catch (err: any) {
-      setAlert({ type: 'error', text: err.response?.data?.message || 'Failed to cancel registration.' });
+    } catch (err) {
+      setAlert({ type: 'error', text: getErrorMessage(err, 'Failed to cancel registration.') });
     } finally {
       setCancellingRegId(null);
     }
   };
 
-  const handleOpenPayment = (regId: string, price: string, title: string) => {
-    setPayingRegId(regId);
-    setPayingAmount(Number(price));
-    setPayingEventTitle(title);
-    setPaymentOpen(true);
-  };
-
-  // Removed handlePaymentSubmit, handled in the JSX block below
-
-  const handleOpenQr = (token: string, title: string) => {
-    setActiveQrToken(token);
-    setActiveEventTitle(title);
-    setQrOpen(true);
-  };
-
-  const getStatusColor = (status: string) => {
-    switch (status) {
-      case 'ACTIVE':
-        return 'success';
-      case 'PENDING':
-        return 'warning';
-      case 'WAITLISTED':
-        return 'info';
-      case 'CANCELLED':
-        return 'error';
-      default:
-        return 'default';
-    }
-  };
-
   if (loading) {
-    return (
-      <Box display="flex" justifyContent="center" alignItems="center" minHeight="50vh">
-        <CircularProgress />
-      </Box>
-    );
+    return <LoadingScreen />;
   }
 
   return (
     <Box>
       <Box mb={4}>
-        <Typography variant="h4" sx={{ fontWeight: 'bold', mb: 1 }}>
+        <Typography variant="h4" sx={{ mb: 0.75 }}>
           My Event Registrations
         </Typography>
         <Typography variant="body2" color="text.secondary">
-          View your registered events, access your signed QR tickets, and check payments.
+          View registered events, access signed QR tickets, and export calendar invites.
         </Typography>
       </Box>
 
@@ -180,47 +118,76 @@ export const StudentRegistrations: React.FC = () => {
           {registrations.map((reg) => (
             <Grid item xs={12} key={reg.id}>
               <Card>
-                <CardContent sx={{ display: 'flex', flexWrap: 'wrap', justifyContent: 'space-between', alignItems: 'center', gap: 2 }}>
+                <CardContent
+                  sx={{
+                    display: 'flex',
+                    flexWrap: 'wrap',
+                    justifyContent: 'space-between',
+                    alignItems: 'center',
+                    gap: 2,
+                  }}
+                >
                   <Box>
                     <Box display="flex" alignItems="center" gap={1.5} mb={1}>
-                      <Typography variant="h6" sx={{ fontWeight: 'bold' }}>
+                      <Typography variant="h6">
                         {reg.event.title}
                       </Typography>
-                      <Chip label={reg.status} color={getStatusColor(reg.status) as any} size="small" />
+                      <Chip label={formatStatus(reg.status)} color={getRegistrationStatusColor(reg.status)} size="small" />
                       {reg.attendance && <Chip label="Attended" color="success" size="small" variant="outlined" />}
                     </Box>
                     <Typography variant="body2" color="text.secondary" paragraph sx={{ mb: 1 }}>
-                      Club: {reg.event.club.name} | Date: {new Date(reg.event.date).toLocaleString()}
+                      Department: {reg.event.club.name} | Date: {new Date(reg.event.date).toLocaleString()}
                     </Typography>
                     <Typography variant="body2" color="text.secondary">
                       Location: {reg.event.location}
-                      {reg.event.isPaid && ` | Paid: $${reg.event.price} (${reg.payment?.status})`}
+                      {reg.event.isPaid && ` | Fee: ${formatCurrency(reg.event.price)} (${formatStatus(reg.payment?.status || 'PENDING')})`}
                     </Typography>
                   </Box>
 
                   <Box display="flex" gap={1.5} flexWrap="wrap">
-
-
                     {reg.status === 'PENDING' && (
                       <Button
                         variant="contained"
-                        color="warning"
                         startIcon={<PaymentIcon />}
-                        onClick={() => handleOpenPayment(reg.id, reg.event.price, reg.event.title)}
+                        onClick={() => {
+                          setPayingRegId(reg.id);
+                          setPayingAmount(Number(reg.event.price));
+                          setPayingEventTitle(reg.event.title);
+                          setPaymentOpen(true);
+                        }}
                       >
                         Complete Payment
                       </Button>
                     )}
 
                     {reg.status === 'ACTIVE' && (
-                      <Button
-                        variant="contained"
-                        color="primary"
-                        startIcon={<QrIcon />}
-                        onClick={() => handleOpenQr(reg.qrToken, reg.event.title)}
-                      >
-                        View QR Ticket
-                      </Button>
+                      <>
+                        <Button
+                          variant="contained"
+                          color="primary"
+                          startIcon={<QrIcon />}
+                          onClick={() => {
+                            setActiveQrToken(reg.qrToken);
+                            setActiveEventTitle(reg.event.title);
+                            setQrOpen(true);
+                          }}
+                        >
+                          View QR Ticket
+                        </Button>
+                        <Button
+                          variant="outlined"
+                          onClick={() =>
+                            downloadProtectedFile(
+                              `/events/${reg.eventId}/ics`,
+                              `${reg.event.title.replace(/\s+/g, '_')}.ics`
+                            ).catch((err) =>
+                              setAlert({ type: 'error', text: getErrorMessage(err, 'Failed to download calendar invite.') })
+                            )
+                          }
+                        >
+                          Add to Calendar (.ics)
+                        </Button>
+                      </>
                     )}
 
                     {reg.status !== 'CANCELLED' && (
@@ -228,7 +195,10 @@ export const StudentRegistrations: React.FC = () => {
                         variant="outlined"
                         color="error"
                         startIcon={<CancelIcon />}
-                        onClick={() => handleCancel(reg.id)}
+                        onClick={() => {
+                          setCancellingRegId(reg.id);
+                          setCancelConfirmOpen(true);
+                        }}
                       >
                         Cancel
                       </Button>
@@ -241,29 +211,12 @@ export const StudentRegistrations: React.FC = () => {
         </Grid>
       )}
 
-      {total > limit && (
-        <Box display="flex" justifyContent="center" mt={4} mb={2} gap={1}>
-          <Button
-            variant="outlined"
-            disabled={page <= 1}
-            onClick={() => fetchRegistrations(page - 1)}
-          >
-            Previous
-          </Button>
-          <Box display="flex" alignItems="center" px={2}>
-            <Typography variant="body2" sx={{ fontWeight: 'bold' }}>
-              Page {page} of {Math.ceil(total / limit)}
-            </Typography>
-          </Box>
-          <Button
-            variant="outlined"
-            disabled={page >= Math.ceil(total / limit)}
-            onClick={() => fetchRegistrations(page + 1)}
-          >
-            Next
-          </Button>
-        </Box>
-      )}
+      <PaginationBar
+        page={page}
+        total={total}
+        limit={REGISTRATIONS_PER_PAGE}
+        onPageChange={fetchRegistrations}
+      />
 
       <Dialog open={qrOpen} onClose={() => setQrOpen(false)} maxWidth="xs" fullWidth>
         <DialogTitle sx={{ textAlign: 'center', fontWeight: 'bold' }}>
@@ -273,13 +226,13 @@ export const StudentRegistrations: React.FC = () => {
           <Typography variant="subtitle1" sx={{ fontWeight: 600, mb: 2, textAlign: 'center' }}>
             {activeEventTitle}
           </Typography>
-          <Box p={2} sx={{ bgcolor: 'white', borderRadius: 3, display: 'flex' }}>
+          <Box p={2} sx={{ bgcolor: colors.canvas, borderRadius: 3, display: 'flex' }}>
             {activeQrToken && <QRCodeSVG value={activeQrToken} size={200} />}
           </Box>
           {activeQrToken && (
             <Box sx={{ mt: 2.5, width: '100%' }}>
               <Typography variant="caption" color="text.secondary" display="block" sx={{ mb: 0.5, textAlign: 'center' }}>
-                Testing Token (click to select and copy):
+                Ticket Token (click to select and copy):
               </Typography>
               <TextField
                 size="small"
@@ -292,11 +245,11 @@ export const StudentRegistrations: React.FC = () => {
                   try {
                     await navigator.clipboard.writeText(activeQrToken);
                   } catch {
-                    console.error('Failed to copy token to clipboard');
+                    // Clipboard access can be denied; input remains selected.
                   }
                 }}
                 sx={{
-                  '& input': { textAlign: 'center', fontSize: '0.75rem', fontFamily: 'monospace', cursor: 'pointer' }
+                  '& input': { textAlign: 'center', fontSize: '0.75rem', fontFamily: 'monospace', cursor: 'pointer' },
                 }}
               />
             </Box>
@@ -315,10 +268,10 @@ export const StudentRegistrations: React.FC = () => {
       <PaymentDialog
         open={paymentOpen}
         onClose={() => setPaymentOpen(false)}
+        registrationId={payingRegId}
         amount={payingAmount}
         eventTitle={payingEventTitle}
-        onSubmit={async (reference) => {
-          await api.post(`/registrations/${payingRegId}/submit-reference`, { reference });
+        onSuccess={() => {
           setAlert({
             type: 'success',
             text: 'Reference submitted. Your seat is held until an organiser verifies it.',

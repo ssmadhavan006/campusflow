@@ -1,9 +1,14 @@
-import React, { useState, useEffect } from 'react';
+import React, { useState, useEffect, useCallback } from 'react';
 import { useParams, useNavigate, Link } from 'react-router-dom';
 import { api, getUploadUrl } from '../services/api';
 import { useAuth } from '../context/AuthContext';
-import { useLanguage } from '../context/LanguageContext';
 import { usePageMeta } from '../hooks/usePageMeta';
+import { Announcement, EventDetailData, RegistrationItem } from '../types/domain';
+import { downloadProtectedFile } from '../utils/download';
+import { getErrorMessage } from '../utils/errors';
+import { formatCurrency, formatStatus, getEventStatusColor } from '../utils/format';
+import { LoadingScreen } from '../components/common/LoadingScreen';
+import { AnnouncementsList } from '../components/common/AnnouncementsList';
 import {
   Box,
   Card,
@@ -26,33 +31,14 @@ import {
   Edit as EditIcon,
 } from '@mui/icons-material';
 
-interface EventDetailData {
-  id: string;
-  title: string;
-  description: string;
-  date: string;
-  duration: number;
-  location: string;
-  capacity: number;
-  remainingSeats: number;
-  isPaid: boolean;
-  price: string;
-  status: string;
-  poster: string | null;
-  organizerId: string;
-  club: { id: string; name: string };
-  organizer: { id: string; name: string; email: string };
-}
-
 export const EventDetail: React.FC = () => {
   const { id } = useParams<{ id: string }>();
   const navigate = useNavigate();
   const { user } = useAuth();
 
-  const { t } = useLanguage();
   const [event, setEvent] = useState<EventDetailData | null>(null);
-  const [myRegistration, setMyRegistration] = useState<any | null>(null);
-  const [announcements, setAnnouncements] = useState<any[]>([]);
+  const [myRegistration, setMyRegistration] = useState<RegistrationItem | null>(null);
+  const [announcements, setAnnouncements] = useState<Announcement[]>([]);
   const [loading, setLoading] = useState(true);
   const [actionLoading, setActionLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
@@ -66,36 +52,38 @@ export const EventDetail: React.FC = () => {
     canonical: true,
   });
 
-  const fetchEventDetails = async () => {
+  const fetchEventDetails = useCallback(async () => {
     try {
-      const [eventRes, regsRes] = await Promise.all([
-        api.get(`/events/${id}`),
-        user?.role === 'STUDENT' ? api.get('/registrations/me') : Promise.resolve({ data: { data: { registrations: [] } } }),
-      ]);
-
-      const ev = eventRes.data.data.event;
-      setEvent(ev);
+      const eventRes = await api.get(`/events/${id}`);
+      setEvent(eventRes.data.data.event);
       setPosterBroken(false);
 
-      api.get(`/events/${id}/announcements`)
-        .then(res => setAnnouncements(res.data.data.announcements || []))
-        .catch(() => {});
+      const [regsRes, annRes] = await Promise.all([
+        user?.role === 'STUDENT'
+          ? api.get('/registrations/me?limit=100')
+          : Promise.resolve({ data: { data: { registrations: [] as RegistrationItem[] } } }),
+        api.get(`/events/${id}/announcements`).catch(() => ({
+          data: { data: { announcements: [] as Announcement[] } },
+        })),
+      ]);
+
+      setAnnouncements(annRes.data.data.announcements || []);
 
       if (user?.role === 'STUDENT') {
-        const regs = regsRes.data.data.registrations;
-        const matched = regs.find((r: any) => r.eventId === id && r.status !== 'CANCELLED');
+        const regs: RegistrationItem[] = regsRes.data.data.registrations;
+        const matched = regs.find((r) => r.eventId === id && r.status !== 'CANCELLED');
         setMyRegistration(matched || null);
       }
-    } catch (err: any) {
-      setError(err.response?.data?.message || 'Failed to load event details.');
+    } catch (err) {
+      setError(getErrorMessage(err, 'Failed to load event details.'));
     } finally {
       setLoading(false);
     }
-  };
+  }, [id, user]);
 
   useEffect(() => {
     fetchEventDetails();
-  }, [id, user]);
+  }, [fetchEventDetails]);
 
   const handleRegister = async () => {
     setError(null);
@@ -104,36 +92,32 @@ export const EventDetail: React.FC = () => {
 
     try {
       const res = await api.post('/registrations', { eventId: id });
-      const reg = res.data.data.registration;
-      
+      const reg: RegistrationItem = res.data.data.registration;
+
       if (reg.status === 'WAITLISTED') {
         setSuccess('Event capacity reached! You have been placed on the waitlist.');
       } else if (event?.isPaid) {
-        setSuccess('Seat temporarily reserved! Please complete the simulated payment to activate your ticket.');
+        setSuccess('Seat reserved! Submit your payment reference from My Registrations to confirm your ticket.');
       } else {
         setSuccess('Registration successful! Your ticket is now active.');
       }
-      
+
       await fetchEventDetails();
-    } catch (err: any) {
-      setError(err.response?.data?.message || 'Registration failed. Please try again.');
+    } catch (err) {
+      setError(getErrorMessage(err, 'Registration failed. Please try again.'));
     } finally {
       setActionLoading(false);
     }
   };
 
   if (loading) {
-    return (
-      <Box display="flex" justifyContent="center" alignItems="center" minHeight="50vh">
-        <CircularProgress />
-      </Box>
-    );
+    return <LoadingScreen />;
   }
 
   if (!event) {
     return (
       <Box p={3}>
-        <Alert severity="error">Event not found.</Alert>
+        <Alert severity="error">{error || 'Event not found.'}</Alert>
       </Box>
     );
   }
@@ -158,19 +142,20 @@ export const EventDetail: React.FC = () => {
       <Grid container spacing={4}>
         <Grid item xs={12} md={7}>
           <Box mb={3}>
-            <Typography variant="caption" sx={{ textTransform: 'uppercase', fontWeight: 'bold', color: 'primary.main', tracking: 1 }}>
+            <Typography variant="caption" sx={{ textTransform: 'uppercase', fontWeight: 'bold', color: 'primary.main', letterSpacing: 1 }}>
               {event.club.name}
             </Typography>
             <Typography variant="h3" sx={{ fontWeight: 'bold', mt: 0.5, mb: 2, letterSpacing: '-0.02em' }}>
               {event.title}
             </Typography>
 
-            <Box display="flex" gap={1} mb={3}>
-              <Chip label={event.status} color={event.status === 'APPROVED' || event.status === 'ONGOING' ? 'success' : 'default'} size="small" />
+            <Box display="flex" gap={1} mb={3} flexWrap="wrap">
+              <Chip label={formatStatus(event.status)} color={getEventStatusColor(event.status)} size="small" />
+              {event.category && <Chip label={event.category} variant="outlined" size="small" />}
               {event.isPaid ? (
-                <Chip label={`Premium: ₹${Number(event.price)}`} color="secondary" size="small" />
+                <Chip label={`Paid: ${formatCurrency(event.price)}`} variant="outlined" size="small" />
               ) : (
-                <Chip label={t('freeEvent')} color="info" size="small" />
+                <Chip label="Free Event" variant="outlined" size="small" />
               )}
             </Box>
           </Box>
@@ -186,8 +171,8 @@ export const EventDetail: React.FC = () => {
             </Box>
           )}
 
-          <Typography variant="h6" sx={{ fontWeight: 'bold', mb: 1.5 }}>
-            {t('aboutEvent')}
+          <Typography variant="h6" sx={{ mb: 1.5 }}>
+            About Event
           </Typography>
           <Typography variant="body1" color="text.secondary" sx={{ whiteSpace: 'pre-line', lineHeight: 1.7, mb: 4 }}>
             {event.description}
@@ -195,27 +180,13 @@ export const EventDetail: React.FC = () => {
 
           <Divider sx={{ my: 4 }} />
 
-          <Typography variant="h6" sx={{ fontWeight: 'bold', mb: 2 }}>
-            {t('announcementsUpdates')}
+          <Typography variant="h6" sx={{ mb: 2 }}>
+            Announcements & Updates
           </Typography>
-          {announcements.length === 0 ? (
-            <Typography variant="body2" color="text.secondary">
-              No announcements have been posted for this event yet.
-            </Typography>
-          ) : (
-            <Box display="flex" flexDirection="column" gap={2}>
-              {announcements.map((ann) => (
-                <Card key={ann.id} variant="outlined" sx={{ borderRadius: 2, p: 2, bgcolor: 'action.hover' }}>
-                  <Typography variant="caption" color="text.secondary" display="block" sx={{ mb: 1 }}>
-                    Posted on {new Date(ann.createdAt).toLocaleString()}
-                  </Typography>
-                  <Typography variant="body2" sx={{ whiteSpace: 'pre-line' }}>
-                    {ann.content}
-                  </Typography>
-                </Card>
-              ))}
-            </Box>
-          )}
+          <AnnouncementsList
+            announcements={announcements}
+            emptyText="No announcements have been posted for this event yet."
+          />
         </Grid>
 
         <Grid item xs={12} md={5}>
@@ -233,6 +204,11 @@ export const EventDetail: React.FC = () => {
                     <Typography variant="body2" sx={{ fontWeight: 600 }}>
                       {new Date(event.date).toLocaleString([], { dateStyle: 'medium', timeStyle: 'short' })}
                     </Typography>
+                    {event.registrationDeadline && (
+                      <Typography variant="caption" color="text.secondary" display="block">
+                        Register by {new Date(event.registrationDeadline).toLocaleString([], { dateStyle: 'medium', timeStyle: 'short' })}
+                      </Typography>
+                    )}
                   </Box>
                 </Box>
 
@@ -267,7 +243,7 @@ export const EventDetail: React.FC = () => {
                   <Box>
                     <Typography variant="caption" color="text.secondary" display="block">Registration Fee</Typography>
                     <Typography variant="body2" sx={{ fontWeight: 600 }}>
-                      {event.isPaid ? `₹${Number(event.price)}` : 'Free'}
+                      {event.isPaid ? formatCurrency(event.price) : 'Free'}
                     </Typography>
                   </Box>
                 </Box>
@@ -284,7 +260,7 @@ export const EventDetail: React.FC = () => {
                           severity={isActive ? 'success' : isWaitlisted ? 'warning' : 'info'}
                           sx={{ mb: 2 }}
                         >
-                          Status: <strong>{myRegistration.status}</strong>
+                          Status: <strong>{formatStatus(myRegistration.status)}</strong>
                           {isPending && ' — Payment approval pending.'}
                           {isWaitlisted && ' — Placed in queue.'}
                         </Alert>
@@ -303,11 +279,17 @@ export const EventDetail: React.FC = () => {
                         fullWidth
                         variant="contained"
                         onClick={handleRegister}
-                        disabled={actionLoading || event.status !== 'APPROVED'}
+                        disabled={
+                          actionLoading ||
+                          event.status !== 'APPROVED' ||
+                          Boolean(event.registrationDeadline && new Date(event.registrationDeadline).getTime() <= Date.now())
+                        }
                         size="large"
                       >
                         {actionLoading ? (
                           <CircularProgress size={24} color="inherit" />
+                        ) : event.registrationDeadline && new Date(event.registrationDeadline).getTime() <= Date.now() ? (
+                          'Registration Closed'
                         ) : event.remainingSeats > 0 ? (
                           event.isPaid ? 'Pay and Register' : 'Register Now'
                         ) : (
@@ -318,16 +300,29 @@ export const EventDetail: React.FC = () => {
                   </>
                 )}
 
+                <Button
+                  fullWidth
+                  variant="outlined"
+                  startIcon={<CalendarIcon />}
+                  onClick={() =>
+                    downloadProtectedFile(
+                      `/events/${event.id}/ics`,
+                      `${event.title.replace(/\s+/g, '_')}.ics`
+                    ).catch((err) => setError(getErrorMessage(err, 'Failed to download calendar invite.')))
+                  }
+                >
+                  Add to Calendar (.ics)
+                </Button>
+
                 {isOrganizer && (
                   <Button
                     fullWidth
                     variant="outlined"
                     startIcon={<EditIcon />}
-                    onClick={() => navigate(`/events/${event.id}/edit`)}
-                    disabled={event.status !== 'DRAFT' && event.status !== 'REJECTED' && user?.role !== 'ADMIN'}
+                    onClick={() => navigate(`/organizer/events/${event.id}`)}
                     size="large"
                   >
-                    Edit Event Details
+                    Manage Event
                   </Button>
                 )}
 

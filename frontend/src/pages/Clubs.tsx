@@ -2,7 +2,12 @@ import React, { useState, useEffect } from 'react';
 import { api } from '../services/api';
 import { useAuth } from '../context/AuthContext';
 import { usePageMeta } from '../hooks/usePageMeta';
+import { Club, ClubMember } from '../types/domain';
+import { getErrorMessage } from '../utils/errors';
+import { formatStatus } from '../utils/format';
+import { DEPARTMENT_OPTIONS } from '../utils/permissions';
 import { ConfirmationDialog } from '../components/common/ConfirmationDialog';
+import { LoadingScreen } from '../components/common/LoadingScreen';
 import {
   Grid,
   Card,
@@ -37,27 +42,6 @@ import {
   ExitToApp as LeaveIcon,
 } from '@mui/icons-material';
 
-interface Club {
-  id: string;
-  name: string;
-  description?: string;
-  createdBy: { name: string; email: string };
-  _count: { members: number; events: number };
-}
-
-interface ClubMember {
-  id: string;
-  clubId: string;
-  userId: string;
-  role: string;
-  user: {
-    id: string;
-    name: string;
-    email: string;
-    role: string;
-  };
-}
-
 export const Clubs: React.FC = () => {
   const { user } = useAuth();
   usePageMeta({ title: 'Departments' });
@@ -67,6 +51,7 @@ export const Clubs: React.FC = () => {
   const [createOpen, setCreateOpen] = useState(false);
   const [name, setName] = useState('');
   const [description, setDescription] = useState('');
+  const [department, setDepartment] = useState('');
   const [createError, setCreateError] = useState<string | null>(null);
   const [createLoading, setCreateLoading] = useState(false);
 
@@ -84,6 +69,7 @@ export const Clubs: React.FC = () => {
   const [editClub, setEditClub] = useState<Club | null>(null);
   const [editName, setEditName] = useState('');
   const [editDescription, setEditDescription] = useState('');
+  const [editDepartment, setEditDepartment] = useState('');
   const [editError, setEditError] = useState<string | null>(null);
   const [editLoading, setEditLoading] = useState(false);
 
@@ -95,10 +81,31 @@ export const Clubs: React.FC = () => {
     onConfirm: () => void;
   } | null>(null);
 
+  const fetchClubs = async () => {
+    try {
+      const res = await api.get('/clubs');
+      setClubs(res.data.data.clubs);
+    } catch (err) {
+      setListMessage({ type: 'error', text: getErrorMessage(err, 'Failed to load departments.') });
+    } finally {
+      setLoading(false);
+    }
+  };
+
+  useEffect(() => {
+    fetchClubs();
+  }, []);
+
+  const refreshSelectedClubMembers = async (clubId: string) => {
+    const res = await api.get(`/clubs/${clubId}`);
+    setMembers(res.data.data.club.members);
+  };
+
   const handleOpenEdit = (club: Club) => {
     setEditClub(club);
     setEditName(club.name);
     setEditDescription(club.description || '');
+    setEditDepartment(club.department || '');
     setEditError(null);
     setEditOpen(true);
   };
@@ -108,11 +115,15 @@ export const Clubs: React.FC = () => {
     setEditError(null);
     setEditLoading(true);
     try {
-      await api.put(`/clubs/${editClub!.id}`, { name: editName, description: editDescription });
+      await api.put(`/clubs/${editClub!.id}`, {
+        name: editName,
+        description: editDescription,
+        department: editDepartment || null,
+      });
       setEditOpen(false);
       fetchClubs();
-    } catch (err: any) {
-      setEditError(err.response?.data?.message || 'Failed to update club.');
+    } catch (err) {
+      setEditError(getErrorMessage(err, 'Failed to update department.'));
     } finally {
       setEditLoading(false);
     }
@@ -129,8 +140,8 @@ export const Clubs: React.FC = () => {
           await api.delete(`/clubs/${clubId}`);
           setListMessage({ type: 'success', text: 'Department deleted.' });
           fetchClubs();
-        } catch (err: any) {
-          setListMessage({ type: 'error', text: err.response?.data?.message || 'Failed to delete club.' });
+        } catch (err) {
+          setListMessage({ type: 'error', text: getErrorMessage(err, 'Failed to delete department.') });
         }
       },
     });
@@ -145,10 +156,10 @@ export const Clubs: React.FC = () => {
         setConfirmDialog(null);
         try {
           await api.delete(`/clubs/${clubId}/leave`);
-          setListMessage({ type: 'success', text: 'Successfully left the club.' });
+          setListMessage({ type: 'success', text: 'Successfully left the department.' });
           fetchClubs();
-        } catch (err: any) {
-          setListMessage({ type: 'error', text: err.response?.data?.message || 'Failed to leave club.' });
+        } catch (err) {
+          setListMessage({ type: 'error', text: getErrorMessage(err, 'Failed to leave department.') });
         }
       },
     });
@@ -164,11 +175,10 @@ export const Clubs: React.FC = () => {
         try {
           await api.delete(`/clubs/${selectedClub!.id}/members/${userId}`);
           setInviteSuccess('Member successfully removed.');
-          const res = await api.get(`/clubs/${selectedClub!.id}`);
-          setMembers(res.data.data.club.members);
-          fetchClubs(); // update counts
-        } catch (err: any) {
-          setInviteError(err.response?.data?.message || 'Failed to remove member.');
+          await refreshSelectedClubMembers(selectedClub!.id);
+          fetchClubs();
+        } catch (err) {
+          setInviteError(getErrorMessage(err, 'Failed to remove member.'));
         }
       },
     });
@@ -178,28 +188,11 @@ export const Clubs: React.FC = () => {
     try {
       await api.put(`/clubs/${selectedClub!.id}/members/${userId}`, { role: newRole });
       setInviteSuccess('Member role successfully updated.');
-      const res = await api.get(`/clubs/${selectedClub!.id}`);
-      setMembers(res.data.data.club.members);
-    } catch (err: any) {
-      setInviteError(err.response?.data?.message || 'Failed to update member role.');
-    }
-  };
-
-
-  const fetchClubs = async () => {
-    try {
-      const res = await api.get('/clubs');
-      setClubs(res.data.data.clubs);
+      await refreshSelectedClubMembers(selectedClub!.id);
     } catch (err) {
-      console.error(err);
-    } finally {
-      setLoading(false);
+      setInviteError(getErrorMessage(err, 'Failed to update member role.'));
     }
   };
-
-  useEffect(() => {
-    fetchClubs();
-  }, []);
 
   const handleCreateClub = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -207,13 +200,14 @@ export const Clubs: React.FC = () => {
     setCreateLoading(true);
 
     try {
-      await api.post('/clubs', { name, description });
+      await api.post('/clubs', { name, description, ...(department ? { department } : {}) });
       setCreateOpen(false);
       setName('');
       setDescription('');
+      setDepartment('');
       fetchClubs();
-    } catch (err: any) {
-      setCreateError(err.response?.data?.message || 'Failed to create club.');
+    } catch (err) {
+      setCreateError(getErrorMessage(err, 'Failed to create department.'));
     } finally {
       setCreateLoading(false);
     }
@@ -225,11 +219,10 @@ export const Clubs: React.FC = () => {
     setInviteSuccess(null);
     setInviteEmail('');
     try {
-      const res = await api.get(`/clubs/${club.id}`);
-      setMembers(res.data.data.club.members);
+      await refreshSelectedClubMembers(club.id);
       setMembersOpen(true);
-    } catch (err: any) {
-      setInviteError(err.response?.data?.message || 'Failed to load department members.');
+    } catch (err) {
+      setListMessage({ type: 'error', text: getErrorMessage(err, 'Failed to load department members.') });
     }
   };
 
@@ -242,21 +235,22 @@ export const Clubs: React.FC = () => {
       await api.post(`/clubs/${selectedClub!.id}/join`, { email: inviteEmail, role: inviteRole });
       setInviteSuccess('Member successfully added!');
       setInviteEmail('');
-      
-      const res = await api.get(`/clubs/${selectedClub!.id}`);
-      setMembers(res.data.data.club.members);
-    } catch (err: any) {
-      setInviteError(err.response?.data?.message || err.message || 'Failed to add member.');
+      await refreshSelectedClubMembers(selectedClub!.id);
+      fetchClubs();
+    } catch (err) {
+      setInviteError(getErrorMessage(err, 'Failed to add member.'));
     }
   };
 
   if (loading) {
-    return (
-      <Box display="flex" justifyContent="center" alignItems="center" minHeight="50vh">
-        <CircularProgress />
-      </Box>
-    );
+    return <LoadingScreen />;
   }
+
+  const filteredClubs = clubs.filter(
+    (c) =>
+      c.name.toLowerCase().includes(searchQuery.toLowerCase()) ||
+      (c.description && c.description.toLowerCase().includes(searchQuery.toLowerCase()))
+  );
 
   return (
     <Box>
@@ -266,7 +260,7 @@ export const Clubs: React.FC = () => {
         </Alert>
       )}
 
-      <Box display="flex" justifyContent="space-between" alignItems="center" mb={4}>
+      <Box display="flex" justifyContent="space-between" alignItems="center" flexWrap="wrap" gap={2} mb={4}>
         <Box>
           <Typography variant="h4" sx={{ fontWeight: 'bold', mb: 1 }}>
             Academic Departments
@@ -298,39 +292,37 @@ export const Clubs: React.FC = () => {
         <Box textAlign="center" py={6}>
           <Typography color="text.secondary">No departments have been registered yet.</Typography>
         </Box>
-      ) : (() => {
-        const filteredClubs = clubs.filter(
-          (c) =>
-            c.name.toLowerCase().includes(searchQuery.toLowerCase()) ||
-            (c.description && c.description.toLowerCase().includes(searchQuery.toLowerCase()))
-        );
+      ) : filteredClubs.length === 0 ? (
+        <Box textAlign="center" py={6}>
+          <Typography color="text.secondary">No departments match your search query.</Typography>
+        </Box>
+      ) : (
+        <Grid container spacing={3}>
+          {filteredClubs.map((club) => {
+            const isCreator = club.createdBy.email.toLowerCase() === user?.email.toLowerCase();
+            const isMember = user?.clubMembers?.some((cm) => cm.clubId === club.id);
 
-        if (filteredClubs.length === 0) {
-          return (
-            <Box textAlign="center" py={6}>
-              <Typography color="text.secondary">No departments match your search query.</Typography>
-            </Box>
-          );
-        }
-
-        return (
-          <Grid container spacing={3}>
-            {filteredClubs.map((club) => (
-              <Grid item xs={12} sm={6} md={4} key={club.id}>
-                <Card sx={{ height: '100%', display: 'flex', flexDirection: 'column', justifyContent: 'space-between' }}>
+            return (
+              <Grid item xs={12} sm={6} md={4} key={club.id} sx={{ display: 'flex' }}>
+                <Card sx={{ width: '100%', display: 'flex', flexDirection: 'column', justifyContent: 'space-between' }}>
                   <CardContent>
                     <Box display="flex" alignItems="center" gap={1.5} mb={2}>
-                      <Box p={1} sx={{ bgcolor: 'rgba(161, 161, 170, 0.15)', borderRadius: 2, color: 'text.primary', display: 'flex' }}>
+                      <Box p={1} sx={{ bgcolor: 'action.hover', borderRadius: 2, color: 'text.primary', display: 'flex' }}>
                         <ClubIcon />
                       </Box>
                       <Typography variant="h6" sx={{ fontWeight: 'bold' }}>
                         {club.name}
                       </Typography>
                     </Box>
-                    <Typography variant="body2" color="text.secondary" paragraph sx={{ height: 45, overflow: 'hidden' }}>
+                    <Typography variant="body2" color="text.secondary" paragraph sx={{ minHeight: 40 }}>
                       {club.description || 'No description provided.'}
                     </Typography>
                     <Divider sx={{ my: 1.5 }} />
+                    {club.department && (
+                      <Typography variant="caption" color="text.secondary" display="block">
+                        Department Code: {club.department}
+                      </Typography>
+                    )}
                     <Typography variant="caption" color="text.secondary" display="block">
                       Leader: {club.createdBy.name}
                     </Typography>
@@ -343,7 +335,7 @@ export const Clubs: React.FC = () => {
                       Manage Members
                     </Button>
                     <Box display="flex" width="100%" gap={1}>
-                      {(user?.role === 'ADMIN' || club.createdBy.email.toLowerCase() === user?.email.toLowerCase()) && (
+                      {(user?.role === 'ADMIN' || isCreator) && (
                         <>
                           <Button fullWidth size="small" variant="outlined" color="primary" onClick={() => handleOpenEdit(club)} startIcon={<EditIcon />}>
                             Edit
@@ -353,26 +345,19 @@ export const Clubs: React.FC = () => {
                           </Button>
                         </>
                       )}
-                      {(() => {
-                        const isCreator = club.createdBy.email.toLowerCase() === user?.email.toLowerCase();
-                        const isMember = user?.clubMembers?.some((cm: { clubId: string; role: string }) => cm.clubId === club.id);
-                        if (isMember && !isCreator) {
-                          return (
-                            <Button fullWidth size="small" variant="outlined" color="warning" onClick={() => handleLeaveClub(club.id)} startIcon={<LeaveIcon />}>
-                              Leave
-                            </Button>
-                          );
-                        }
-                        return null;
-                      })()}
+                      {isMember && !isCreator && (
+                        <Button fullWidth size="small" variant="outlined" color="warning" onClick={() => handleLeaveClub(club.id)} startIcon={<LeaveIcon />}>
+                          Leave
+                        </Button>
+                      )}
                     </Box>
                   </CardActions>
                 </Card>
               </Grid>
-            ))}
-          </Grid>
-        );
-      })()}
+            );
+          })}
+        </Grid>
+      )}
 
       <Dialog open={createOpen} onClose={() => setCreateOpen(false)} maxWidth="xs" fullWidth>
         <DialogTitle sx={{ fontWeight: 'bold' }}>Create New Department</DialogTitle>
@@ -388,6 +373,21 @@ export const Clubs: React.FC = () => {
               onChange={(e) => setName(e.target.value)}
               disabled={createLoading}
             />
+            <FormControl fullWidth margin="dense" disabled={createLoading}>
+              <InputLabel>Department Scope (Optional)</InputLabel>
+              <Select
+                value={department}
+                label="Department Scope (Optional)"
+                onChange={(e) => setDepartment(e.target.value)}
+              >
+                <MenuItem value="">Campus-wide (No single department)</MenuItem>
+                {DEPARTMENT_OPTIONS.map((opt) => (
+                  <MenuItem key={opt.value} value={opt.value}>
+                    {opt.label}
+                  </MenuItem>
+                ))}
+              </Select>
+            </FormControl>
             <TextField
               fullWidth
               label="Description"
@@ -424,6 +424,36 @@ export const Clubs: React.FC = () => {
               onChange={(e) => setEditName(e.target.value)}
               disabled={editLoading}
             />
+            <FormControl fullWidth margin="dense" disabled={createLoading}>
+              <InputLabel>Department Scope (Optional)</InputLabel>
+              <Select
+                value={department}
+                label="Department Scope (Optional)"
+                onChange={(e) => setDepartment(e.target.value)}
+              >
+                <MenuItem value="">Campus-wide (No single department)</MenuItem>
+                {DEPARTMENT_OPTIONS.map((opt) => (
+                  <MenuItem key={opt.value} value={opt.value}>
+                    {opt.label}
+                  </MenuItem>
+                ))}
+              </Select>
+            </FormControl>
+            <FormControl fullWidth margin="dense" disabled={editLoading}>
+              <InputLabel>Department Scope (Optional)</InputLabel>
+              <Select
+                value={editDepartment}
+                label="Department Scope (Optional)"
+                onChange={(e) => setEditDepartment(e.target.value)}
+              >
+                <MenuItem value="">Campus-wide (No single department)</MenuItem>
+                {DEPARTMENT_OPTIONS.map((opt) => (
+                  <MenuItem key={opt.value} value={opt.value}>
+                    {opt.label}
+                  </MenuItem>
+                ))}
+              </Select>
+            </FormControl>
             <TextField
               fullWidth
               label="Description"
@@ -452,9 +482,28 @@ export const Clubs: React.FC = () => {
         </DialogTitle>
         <DialogContent>
           {(() => {
-            const isRequesterLeader = members.some((m) => m.user.email.toLowerCase() === user?.email.toLowerCase() && (m.role === 'HOD' || m.role === 'FACULTY'));
-            const isRequesterCoordinator = selectedClub?.createdBy.email.toLowerCase() === user?.email.toLowerCase() || user?.role === 'ADMIN';
+            const isRequesterLeader = members.some(
+              (m) =>
+                m.user.email.toLowerCase() === user?.email.toLowerCase() &&
+                ['HOD', 'FACULTY', 'COORDINATOR', 'LEADER'].includes(m.role)
+            );
+            const isRequesterCoordinator =
+              selectedClub?.createdBy.email.toLowerCase() === user?.email.toLowerCase() ||
+              user?.role === 'ADMIN';
             const canAddMembers = isRequesterCoordinator || isRequesterLeader;
+
+            const roleMenuItems = [
+              <MenuItem key="STUDENT" value="STUDENT">Student</MenuItem>,
+              <MenuItem key="MEMBER" value="MEMBER">Member</MenuItem>,
+              ...(isRequesterCoordinator
+                ? [
+                    <MenuItem key="FACULTY" value="FACULTY">Faculty</MenuItem>,
+                    <MenuItem key="HOD" value="HOD">HOD</MenuItem>,
+                    <MenuItem key="LEADER" value="LEADER">Leader</MenuItem>,
+                    <MenuItem key="COORDINATOR" value="COORDINATOR">Coordinator</MenuItem>,
+                  ]
+                : []),
+            ];
 
             return (
               <>
@@ -464,22 +513,20 @@ export const Clubs: React.FC = () => {
                       <TextField
                         fullWidth
                         size="small"
-                        label="Student Email to Add"
+                        label="Member Email to Add"
                         variant="outlined"
-                        placeholder="e.g. student@campusflow.com"
+                        placeholder="e.g. student@college.edu"
                         value={inviteEmail}
                         onChange={(e) => setInviteEmail(e.target.value)}
                       />
-                      <FormControl size="small" sx={{ minWidth: 120 }}>
+                      <FormControl size="small" sx={{ minWidth: 145 }}>
                         <InputLabel>Role</InputLabel>
                         <Select
                           value={inviteRole}
                           label="Role"
                           onChange={(e) => setInviteRole(e.target.value)}
                         >
-                          <MenuItem value="STUDENT">Student</MenuItem>
-                          {isRequesterCoordinator && <MenuItem value="FACULTY">Faculty</MenuItem>}
-                          {isRequesterCoordinator && <MenuItem value="HOD">HOD</MenuItem>}
+                          {roleMenuItems}
                         </Select>
                       </FormControl>
                       <Button variant="contained" startIcon={<MemberAddIcon />} onClick={handleAddMember}>
@@ -501,22 +548,26 @@ export const Clubs: React.FC = () => {
                 ) : (
                   <List>
                     {members.map((m) => {
-                      const isMemberCoordinator = selectedClub?.createdBy.email.toLowerCase() === m.user.email.toLowerCase();
+                      const isMemberCoordinator =
+                        selectedClub?.createdBy.email.toLowerCase() === m.user.email.toLowerCase();
+                      const isMemberPrivileged = ['HOD', 'FACULTY', 'COORDINATOR', 'LEADER'].includes(m.role);
+                      const canEditMember =
+                        canAddMembers &&
+                        !isMemberCoordinator &&
+                        (isRequesterCoordinator || !isMemberPrivileged);
                       return (
                         <ListItem
                           key={m.id}
                           secondaryAction={
-                            canAddMembers && !isMemberCoordinator ? (
+                            canEditMember ? (
                               <Box sx={{ display: 'flex', alignItems: 'center', gap: 1.5 }}>
                                 <Select
                                   size="small"
                                   value={m.role}
                                   onChange={(e) => handleUpdateMemberRole(m.user.id, e.target.value)}
-                                  sx={{ minWidth: 120 }}
+                                  sx={{ minWidth: 145 }}
                                 >
-                                  <MenuItem value="STUDENT">Student</MenuItem>
-                                  {isRequesterCoordinator && <MenuItem value="FACULTY">Faculty</MenuItem>}
-                                  {isRequesterCoordinator && <MenuItem value="HOD">HOD</MenuItem>}
+                                  {roleMenuItems}
                                 </Select>
                                 <IconButton edge="end" aria-label="delete" onClick={() => handleRemoveMember(m.user.id)}>
                                   <DeleteIcon color="error" />
@@ -524,7 +575,7 @@ export const Clubs: React.FC = () => {
                               </Box>
                             ) : (
                               <Typography variant="body2" color="text.secondary" sx={{ mr: 2 }}>
-                                {m.role}
+                                {formatStatus(m.role)}
                               </Typography>
                             )
                           }
