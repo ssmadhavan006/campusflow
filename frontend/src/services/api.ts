@@ -1,4 +1,4 @@
-import axios from 'axios';
+import axios, { AxiosError, InternalAxiosRequestConfig } from 'axios';
 
 export const api = axios.create({
   baseURL: '/api',
@@ -6,7 +6,23 @@ export const api = axios.create({
   timeout: 15000,
 });
 
+export const publicApi = axios.create({
+  baseURL: '/api',
+  timeout: 15000,
+});
+
+export interface ApiErrorPayload {
+  message?: string;
+  errors?: { field: string; message: string }[];
+}
+
+export function getAxiosErrorInfo(error: unknown): { status?: number; data?: ApiErrorPayload } | null {
+  if (!axios.isAxiosError<ApiErrorPayload>(error)) return null;
+  return { status: error.response?.status, data: error.response?.data };
+}
+
 let accessToken: string | null = null;
+let onUnauthorizedHandler: (() => void) | null = null;
 
 export const setAccessToken = (token: string | null) => {
   accessToken = token;
@@ -14,31 +30,37 @@ export const setAccessToken = (token: string | null) => {
 
 export const getAccessToken = () => accessToken;
 
-/**
- * Builds a URL for a protected /uploads asset with the access token attached
- * as a query param, since browser-native <img>/<link> requests cannot send
- * an Authorization header.
- */
-export const getUploadUrl = (relativePath: string) => {
-  const token = accessToken ? `?token=${encodeURIComponent(accessToken)}` : '';
-  return `/uploads/${relativePath}${token}`;
+export const setUnauthorizedHandler = (handler: (() => void) | null) => {
+  onUnauthorizedHandler = handler;
 };
 
-api.interceptors.request.use((config) => {
-  if (accessToken && config.headers) {
-    config.headers.Authorization = `Bearer ${accessToken}`;
-  }
-  return config;
-}, (error) => {
-  return Promise.reject(error);
-});
+export const getUploadUrl = (relativePath: string) => `/uploads/${relativePath}`;
 
-let failedQueue: any[] = [];
+api.interceptors.request.use(
+  (config) => {
+    if (accessToken && config.headers) {
+      config.headers.Authorization = `Bearer ${accessToken}`;
+    }
+    return config;
+  },
+  (error) => Promise.reject(error)
+);
+
+interface QueuedRequest {
+  resolve: (token: string) => void;
+  reject: (error: unknown) => void;
+}
+
+interface RetryableRequestConfig extends InternalAxiosRequestConfig {
+  _retry?: boolean;
+}
+
+let failedQueue: QueuedRequest[] = [];
 let refreshPromise: Promise<string> | null = null;
 
-const processQueue = (error: any, token: string | null = null) => {
+const processQueue = (error: unknown, token: string | null = null) => {
   failedQueue.forEach((prom) => {
-    if (error) {
+    if (error || !token) {
       prom.reject(error);
     } else {
       prom.resolve(token);
@@ -48,26 +70,28 @@ const processQueue = (error: any, token: string | null = null) => {
 };
 
 /**
- * Auth endpoints intentionally return 401 as their normal failure response (wrong
- * password, no session yet, an already-rotated refresh token). Retrying those via
- * another refresh attempt is never correct: a failed login isn't fixed by refreshing
- * a session that doesn't exist, and it previously replaced the real "Invalid email or
- * password" message with the refresh call's own unrelated error.
+ * Auth endpoints return 401 as their normal failure response (wrong password, no
+ * session yet, rotated token); retrying them via /auth/refresh would overwrite the
+ * real error message.
  */
-const AUTH_ENDPOINTS_NOT_RETRIED = ['/auth/login', '/auth/register', '/auth/refresh', '/auth/google-login', '/auth/logout'];
+const AUTH_ENDPOINTS_NOT_RETRIED = [
+  '/auth/login',
+  '/auth/register',
+  '/auth/refresh',
+  '/auth/google-login',
+  '/auth/logout',
+  '/auth/change-password',
+  '/auth/forgot-password',
+  '/auth/reset-password',
+];
 
 const isAuthEndpoint = (url?: string) =>
-  !!url && AUTH_ENDPOINTS_NOT_RETRIED.some((path) => url.includes(path));
+  Boolean(url && AUTH_ENDPOINTS_NOT_RETRIED.some((path) => url.includes(path)));
 
 /**
- * The single entry point for rotating the refresh-token cookie. Every caller — the
- * initial session restore on app mount and the response interceptor below — goes
- * through this function, and concurrent callers share one in-flight promise instead of
- * each firing their own `POST /auth/refresh`. Two overlapping requests presenting the
- * same refresh token is exactly what the backend's theft-detection treats as token
- * reuse, revoking every session for the user — this used to happen routinely because
- * React StrictMode double-invokes the mount effect that used to call `/auth/refresh`
- * directly, with no de-duplication.
+ * Single entry point for rotating the refresh-token cookie. Concurrent callers share
+ * one in-flight promise because two overlapping refresh requests trip backend token
+ * reuse detection and revoke all sessions.
  */
 export const refreshSession = (): Promise<string> => {
   if (refreshPromise) {
@@ -90,23 +114,21 @@ export const refreshSession = (): Promise<string> => {
 
 api.interceptors.response.use(
   (response) => response,
-  async (error) => {
-    const originalRequest = error.config;
+  async (error: AxiosError) => {
+    const originalRequest = error.config as RetryableRequestConfig | undefined;
 
-    if (error.response?.status === 401 && isAuthEndpoint(originalRequest?.url)) {
+    if (!originalRequest || (error.response?.status === 401 && isAuthEndpoint(originalRequest.url))) {
       return Promise.reject(error);
     }
 
     if (error.response?.status === 401 && !originalRequest._retry) {
       if (refreshPromise) {
-        return new Promise((resolve, reject) => {
+        return new Promise<string>((resolve, reject) => {
           failedQueue.push({ resolve, reject });
-        })
-          .then((token) => {
-            originalRequest.headers.Authorization = `Bearer ${token}`;
-            return api(originalRequest);
-          })
-          .catch((err) => Promise.reject(err));
+        }).then((token) => {
+          originalRequest.headers.Authorization = `Bearer ${token}`;
+          return api(originalRequest);
+        });
       }
 
       originalRequest._retry = true;
@@ -119,7 +141,7 @@ api.interceptors.response.use(
       } catch (refreshError) {
         processQueue(refreshError, null);
         setAccessToken(null);
-        window.dispatchEvent(new Event('auth:unauthorized'));
+        onUnauthorizedHandler?.();
         return Promise.reject(refreshError);
       }
     }

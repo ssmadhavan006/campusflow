@@ -1,4 +1,4 @@
-import React, { useState } from 'react';
+import React, { useState, useEffect, useRef } from 'react';
 import {
   Dialog,
   DialogTitle,
@@ -14,26 +14,25 @@ import {
   Tooltip,
 } from '@mui/material';
 import { ContentCopy as CopyIcon, Check as CheckIcon } from '@mui/icons-material';
+import { api } from '../../services/api';
 import { radii, type as type_ } from '../../theme/tokens';
+import { getErrorMessage } from '../../utils/errors';
+import { formatCurrency } from '../../utils/format';
 
 interface PaymentDialogProps {
   open: boolean;
   onClose: () => void;
-  onSubmit: (reference: string) => Promise<void>;
+  registrationId: string | null;
+  onSuccess: () => void;
   amount: number;
-  /** Shown in the dialog so the student knows what they are paying for. */
   eventTitle?: string;
 }
 
-const env = (import.meta as any).env;
+const env = import.meta.env;
 
 /**
- * The institution's collection details, supplied at deploy time.
- *
- * These are per-deployment, not per-event: a college collects into one account. They
- * are read from the build environment rather than hardcoded so a real deployment does
- * not ship someone else's account number — if they are absent the dialog says so
- * plainly instead of showing a plausible-looking fake.
+ * Institution collection details supplied at build time rather than hardcoded so a
+ * deployment never ships someone else's account details.
  */
 const payment = {
   upiId: env.VITE_PAYMENT_UPI_ID as string | undefined,
@@ -46,17 +45,20 @@ const payment = {
 const hasUpi = Boolean(payment.upiId);
 const hasBank = Boolean(payment.bankName && payment.accountNumber && payment.ifsc);
 
-/** A labelled value with a copy button — account numbers should never be retyped. */
 const CopyRow: React.FC<{ label: string; value: string }> = ({ label, value }) => {
   const [copied, setCopied] = useState(false);
+  const timerRef = useRef<ReturnType<typeof setTimeout>>();
+
+  useEffect(() => () => clearTimeout(timerRef.current), []);
 
   const copy = async () => {
     try {
       await navigator.clipboard.writeText(value);
       setCopied(true);
-      setTimeout(() => setCopied(false), 1600);
+      clearTimeout(timerRef.current);
+      timerRef.current = setTimeout(() => setCopied(false), 1600);
     } catch {
-      // Clipboard access can be denied; the value is on screen either way.
+      // Clipboard access can be denied; value remains visible on screen.
     }
   };
 
@@ -80,7 +82,8 @@ const CopyRow: React.FC<{ label: string; value: string }> = ({ label, value }) =
 export const PaymentDialog: React.FC<PaymentDialogProps> = ({
   open,
   onClose,
-  onSubmit,
+  registrationId,
+  onSuccess,
   amount,
   eventTitle,
 }) => {
@@ -89,6 +92,7 @@ export const PaymentDialog: React.FC<PaymentDialogProps> = ({
   const [paymentLoading, setPaymentLoading] = useState(false);
 
   const handleSubmit = async () => {
+    if (!registrationId) return;
     const trimmed = paymentRef.trim();
     if (trimmed.length < 5) {
       setPaymentError('Enter the transaction reference from your payment app or bank.');
@@ -97,11 +101,12 @@ export const PaymentDialog: React.FC<PaymentDialogProps> = ({
     setPaymentError(null);
     setPaymentLoading(true);
     try {
-      await onSubmit(trimmed);
+      await api.post(`/registrations/${registrationId}/submit-reference`, { reference: trimmed });
       setPaymentRef('');
       onClose();
-    } catch (err: any) {
-      setPaymentError(err.response?.data?.message || 'Could not submit your reference.');
+      onSuccess();
+    } catch (err) {
+      setPaymentError(getErrorMessage(err, 'Could not submit your reference.'));
     } finally {
       setPaymentLoading(false);
     }
@@ -119,7 +124,7 @@ export const PaymentDialog: React.FC<PaymentDialogProps> = ({
 
       <DialogContent>
         <Typography sx={{ ...type_.body, mb: 3 }} color="text.secondary">
-          Pay ₹{amount.toFixed(2)}
+          Pay {formatCurrency(amount)}
           {eventTitle ? ` for ${eventTitle}` : ''}, then enter the transaction reference below.
           An organiser verifies it before your seat is confirmed — your registration is held
           until then.
@@ -150,7 +155,7 @@ export const PaymentDialog: React.FC<PaymentDialogProps> = ({
                 variant="outlined"
                 size="small"
                 sx={{ mt: 1.5 }}
-                // Opening a upi:// link only works on a device with a UPI app installed.
+                // Opening a upi:// link requires a UPI app installed on the device.
                 rel="noopener"
               >
                 Open in a UPI app

@@ -2,9 +2,11 @@ import React, { useState, useEffect, useCallback } from 'react';
 import { useLocation, Link } from 'react-router-dom';
 import { useAuth } from '../../context/AuthContext';
 import { useThemeMode } from '../../context/ThemeModeContext';
-import { useLanguage } from '../../context/LanguageContext';
 import { api } from '../../services/api';
 import { getSocket } from '../../services/socket';
+import { NotificationItem } from '../../types/domain';
+import { canScanAttendance, hasAnyRole, ROLE_GROUPS } from '../../utils/permissions';
+import { GlobalNavBar } from './GlobalNavBar';
 import {
   AppBar,
   Box,
@@ -34,16 +36,8 @@ import {
 } from '@mui/icons-material';
 import { colors, navHeights, radii, type as type_ } from '../../theme/tokens';
 
-interface Notification {
-  id: string;
-  title: string;
-  message: string;
-  read: boolean;
-  createdAt: string;
-}
-
 interface NavLink {
-  /** Stable identity — labels are translated and several sections share one. */
+  /** Stable key because multiple sections share the translated label "Dashboard". */
   key: string;
   text: string;
   path: string;
@@ -51,27 +45,14 @@ interface NavLink {
 
 const NOTIFICATIONS_PER_PAGE = 5;
 
-/**
- * The application shell, built on the template's two-strip navigation:
- *
- *   global-nav      — a slim, always-black bar carrying identity and account actions.
- *   sub-nav-frosted — a parchment strip, frosted over the scrolling content, carrying
- *                     the section links for whoever is signed in.
- *
- * The previous shell used a 260px permanent sidebar. It is replaced because the
- * template's rhythm depends on content running full width beneath two thin strips —
- * a fixed sidebar permanently steals a third of a phone-sized viewport, and this is an
- * app students use on their phones at a venue gate.
- */
 export const Layout: React.FC<{ children: React.ReactNode }> = ({ children }) => {
   const { user, logout } = useAuth();
   const { mode, toggleTheme } = useThemeMode();
-  const { language, setLanguage, t } = useLanguage();
   const location = useLocation();
 
   const [mobileOpen, setMobileOpen] = useState(false);
   const [accountAnchor, setAccountAnchor] = useState<null | HTMLElement>(null);
-  const [notifications, setNotifications] = useState<Notification[]>([]);
+  const [notifications, setNotifications] = useState<NotificationItem[]>([]);
   const [notiAnchor, setNotiAnchor] = useState<null | HTMLElement>(null);
   const [notificationPage, setNotificationPage] = useState(1);
   const [totalNotifications, setTotalNotifications] = useState(0);
@@ -87,7 +68,7 @@ export const Layout: React.FC<{ children: React.ReactNode }> = ({ children }) =>
       setNotifications((prev) => {
         if (page === 1) return items;
         const seen = new Set(prev.map((n) => n.id));
-        return [...prev, ...items.filter((n: Notification) => !seen.has(n.id))];
+        return [...prev, ...items.filter((n: NotificationItem) => !seen.has(n.id))];
       });
       setTotalNotifications(total ?? 0);
       setUnreadCount(unread ?? 0);
@@ -103,7 +84,7 @@ export const Layout: React.FC<{ children: React.ReactNode }> = ({ children }) =>
     fetchNotifications(1);
 
     const socket = getSocket();
-    const handleNewNotification = (notification: Notification) => {
+    const handleNewNotification = (notification: NotificationItem) => {
       setNotifications((prev) => [notification, ...prev]);
       setTotalNotifications((prev) => prev + 1);
       setUnreadCount((prev) => prev + 1);
@@ -119,8 +100,7 @@ export const Layout: React.FC<{ children: React.ReactNode }> = ({ children }) =>
     };
   }, [user, fetchNotifications]);
 
-  // Close the mobile tray whenever navigation happens, so a link tap doesn't leave the
-  // menu covering the page it just opened.
+  // Close the mobile tray on route change so a link tap reveals the target page.
   useEffect(() => {
     setMobileOpen(false);
   }, [location.pathname]);
@@ -147,46 +127,37 @@ export const Layout: React.FC<{ children: React.ReactNode }> = ({ children }) =>
     }
   };
 
-  /**
-   * Section links for the signed-in role. Each carries a stable `key` because several
-   * sections legitimately share the label "Dashboard" — keying on the label alone
-   * collided for admins, who see more than one of them.
-   */
   const getNavLinks = (): NavLink[] => {
-    const links: NavLink[] = [{ key: 'events', text: t('allEvents'), path: '/events' }];
-    const role = user?.role;
+    const links: NavLink[] = [
+      { key: 'events', text: 'All Events', path: '/events' },
+      { key: 'clubs', text: 'Departments', path: '/clubs' },
+    ];
 
-    if (role === 'STUDENT' || role === 'ADMIN') {
+    if (hasAnyRole(user, ROLE_GROUPS.studentPages)) {
       links.push(
-        { key: 'student-home', text: t('dashboard'), path: '/student-dashboard' },
-        { key: 'student-registrations', text: t('registrations'), path: '/student-registrations' },
-        { key: 'student-ods', text: t('myODs'), path: '/student-ods' }
+        { key: 'student-home', text: 'Dashboard', path: '/student-dashboard' },
+        { key: 'student-registrations', text: 'Registrations', path: '/student-registrations' },
+        { key: 'student-ods', text: 'My OD Letters', path: '/student-ods' }
       );
     }
 
-    if (role === 'FACULTY' || role === 'HOD' || role === 'ADMIN') {
+    if (hasAnyRole(user, ROLE_GROUPS.organizerPages)) {
       links.push(
-        { key: 'organizer', text: t('organizer'), path: '/organizer-dashboard' },
-        { key: 'create-event', text: t('createEvent'), path: '/create-event' }
+        { key: 'organizer', text: 'Organizer', path: '/organizer-dashboard' },
+        { key: 'create-event', text: 'Create Event', path: '/create-event' }
       );
     }
 
-    if (role === 'HOD' || role === 'ADMIN') {
-      links.push({ key: 'approvals', text: t('approvals'), path: '/faculty-dashboard' });
+    if (hasAnyRole(user, ROLE_GROUPS.approverPages)) {
+      links.push({ key: 'approvals', text: 'Approvals', path: '/faculty-dashboard' });
     }
 
-    const isClubMember = Boolean(user?.clubMembers && user.clubMembers.length > 0);
-    const canScan =
-      ['ADMIN', 'FACULTY', 'HOD'].includes(role || '') || (role === 'STUDENT' && isClubMember);
-    if (canScan) {
-      links.push({ key: 'scanner', text: t('scanner'), path: '/volunteer-scanner' });
+    if (canScanAttendance(user)) {
+      links.push({ key: 'scanner', text: 'Scanner', path: '/volunteer-scanner' });
     }
 
-    if (role === 'ADMIN') {
-      links.push(
-        { key: 'clubs', text: t('clubs'), path: '/clubs' },
-        { key: 'admin', text: t('admin'), path: '/admin-dashboard' }
-      );
+    if (hasAnyRole(user, ROLE_GROUPS.adminPages)) {
+      links.push({ key: 'admin', text: 'Admin', path: '/admin-dashboard' });
     }
 
     return links;
@@ -195,21 +166,16 @@ export const Layout: React.FC<{ children: React.ReactNode }> = ({ children }) =>
   const navLinks = getNavLinks();
   const isActive = (path: string) => location.pathname.startsWith(path);
   const activeLink = navLinks.find((l) => isActive(l.path));
+  const sectionTitle = location.pathname.startsWith('/profile')
+    ? 'Profile'
+    : location.pathname.startsWith('/organizer/events')
+      ? 'Organizer'
+      : (activeLink?.text ?? 'Dashboard');
 
   const initials = user?.name ? user.name.charAt(0).toUpperCase() : '?';
 
   const accountActions = (
     <>
-      <Tooltip title={language === 'en' ? 'தமிழில் பார்க்க' : 'View in English'}>
-        <Button
-          size="small"
-          onClick={() => setLanguage(language === 'en' ? 'ta' : 'en')}
-          sx={{ color: colors.onDark, minWidth: 0, ...type_.navLink }}
-        >
-          {language === 'en' ? 'EN' : 'தமிழ்'}
-        </Button>
-      </Tooltip>
-
       <Tooltip title={mode === 'dark' ? 'Light appearance' : 'Dark appearance'}>
         <IconButton
           size="small"
@@ -246,23 +212,12 @@ export const Layout: React.FC<{ children: React.ReactNode }> = ({ children }) =>
 
   return (
     <Box sx={{ minHeight: '100vh', bgcolor: 'background.default' }}>
-      {/* ---- global-nav: always black, 44px, identity + account ---- */}
-      <Box
-        component="header"
-        sx={{
-          position: 'fixed',
-          top: 0,
-          left: 0,
-          right: 0,
-          zIndex: (theme) => theme.zIndex.appBar + 1,
-          height: navHeights.global,
-          bgcolor: colors.surfaceBlack,
-          color: colors.onDark,
-          display: 'flex',
-          alignItems: 'center',
-        }}
-      >
-        <Container maxWidth="xl" sx={{ display: 'flex', alignItems: 'center', gap: 2 }}>
+      <GlobalNavBar
+        brandTo="/events"
+        maxWidth="xl"
+        position="fixed"
+        zIndex={(theme) => theme.zIndex.appBar + 1}
+        leftSlot={
           <IconButton
             size="small"
             edge="start"
@@ -272,22 +227,8 @@ export const Layout: React.FC<{ children: React.ReactNode }> = ({ children }) =>
           >
             {mobileOpen ? <CloseIcon sx={{ fontSize: 18 }} /> : <MenuIcon sx={{ fontSize: 18 }} />}
           </IconButton>
-
-          <Typography
-            component={Link}
-            to="/events"
-            sx={{
-              ...type_.captionStrong,
-              color: colors.onDark,
-              textDecoration: 'none',
-              letterSpacing: '-0.02em',
-            }}
-          >
-            CampusFlow
-          </Typography>
-
-          <Box sx={{ flexGrow: 1 }} />
-
+        }
+        rightSlot={
           <Box sx={{ display: 'flex', alignItems: 'center', gap: 0.5 }}>
             {accountActions}
             <IconButton
@@ -316,10 +257,9 @@ export const Layout: React.FC<{ children: React.ReactNode }> = ({ children }) =>
               </Box>
             </IconButton>
           </Box>
-        </Container>
-      </Box>
+        }
+      />
 
-      {/* ---- account menu: reachable on every viewport, not just the mobile drawer ---- */}
       <Menu
         anchorEl={accountAnchor}
         open={Boolean(accountAnchor)}
@@ -337,12 +277,8 @@ export const Layout: React.FC<{ children: React.ReactNode }> = ({ children }) =>
           </Typography>
         </Box>
         <Divider />
-        <MenuItem
-          component={Link}
-          to="/profile"
-          onClick={() => setAccountAnchor(null)}
-        >
-          {t('profile')}
+        <MenuItem component={Link} to="/profile" onClick={() => setAccountAnchor(null)}>
+          Profile
         </MenuItem>
         <MenuItem
           onClick={() => {
@@ -351,16 +287,15 @@ export const Layout: React.FC<{ children: React.ReactNode }> = ({ children }) =>
           }}
         >
           <LogoutIcon sx={{ fontSize: 18, mr: 1 }} />
-          {t('logout')}
+          Logout
         </MenuItem>
       </Menu>
 
-      {/* ---- sub-nav-frosted: section links + the section's own name ---- */}
       <AppBar position="fixed" sx={{ top: navHeights.global }}>
         <Container maxWidth="xl">
           <Toolbar disableGutters sx={{ gap: 3 }}>
             <Typography sx={{ ...type_.tagline, fontSize: 17, whiteSpace: 'nowrap' }}>
-              {activeLink?.text ?? t('dashboard')}
+              {sectionTitle}
             </Typography>
 
             <Box
@@ -401,13 +336,12 @@ export const Layout: React.FC<{ children: React.ReactNode }> = ({ children }) =>
               variant={isActive('/profile') ? 'contained' : 'outlined'}
               sx={{ whiteSpace: 'nowrap' }}
             >
-              {t('profile')}
+              Profile
             </Button>
           </Toolbar>
         </Container>
       </AppBar>
 
-      {/* ---- mobile tray: the sub-nav's links, moved into a sheet ---- */}
       <Drawer
         anchor="left"
         open={mobileOpen}
@@ -450,7 +384,12 @@ export const Layout: React.FC<{ children: React.ReactNode }> = ({ children }) =>
           <List sx={{ flexGrow: 1, p: 0 }}>
             {navLinks.map((link) => (
               <ListItem key={link.key} disablePadding>
-                <ListItemButton component={Link} to={link.path} sx={{ px: 1.5, py: 1.25 }}>
+                <ListItemButton
+                  component={Link}
+                  to={link.path}
+                  onClick={() => setMobileOpen(false)}
+                  sx={{ px: 1.5, py: 1.25 }}
+                >
                   <ListItemText
                     primary={link.text}
                     primaryTypographyProps={{
@@ -473,12 +412,11 @@ export const Layout: React.FC<{ children: React.ReactNode }> = ({ children }) =>
               logout();
             }}
           >
-            {t('logout')}
+            Logout
           </Button>
         </Box>
       </Drawer>
 
-      {/* ---- notification bell ---- */}
       <Menu
         anchorEl={notiAnchor}
         open={Boolean(notiAnchor)}
@@ -551,7 +489,6 @@ export const Layout: React.FC<{ children: React.ReactNode }> = ({ children }) =>
         )}
       </Menu>
 
-      {/* ---- content ---- */}
       <Box
         component="main"
         sx={{

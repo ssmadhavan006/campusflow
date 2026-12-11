@@ -19,7 +19,7 @@ const readStoredMode = (): ThemeMode | null => {
     const saved = localStorage.getItem(STORAGE_KEY);
     return saved === 'light' || saved === 'dark' ? saved : null;
   } catch {
-    // Private browsing / blocked site data — fall back to the system preference.
+    // Private browsing / blocked storage — fall back to system preference.
     return null;
   }
 };
@@ -37,18 +37,15 @@ export const ThemeModeProvider: React.FC<{ children: React.ReactNode }> = ({ chi
       try {
         localStorage.setItem(STORAGE_KEY, next);
       } catch {
-        // Non-fatal: the choice just won't survive a reload.
+        // Non-fatal: choice won't persist across reload.
       }
       return next;
     });
   };
 
-  // Keep the document itself in step with the theme, so the area outside the React
-  // root (overscroll, the browser's own UI hints) matches rather than flashing the
-  // opposite colour.
+  // Sync the document colorScheme so browser UI hints match the theme.
   useEffect(() => {
     document.documentElement.style.colorScheme = mode;
-    document.body.style.backgroundColor = mode === 'dark' ? '#252527' : '#f5f5f7';
   }, [mode]);
 
   const theme = useMemo(() => createAppTheme(mode), [mode]);

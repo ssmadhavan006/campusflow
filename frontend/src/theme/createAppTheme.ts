@@ -135,7 +135,7 @@ export function createAppTheme(mode: 'light' | 'dark'): Theme {
           sizeSmall: { ...type_.buttonUtility, padding: '8px 15px' },
           sizeLarge: { ...type_.buttonLarge, padding: '14px 28px' },
           contained: {
-            '&:hover': { backgroundColor: isDark ? '#4aa8ff' : colors.primaryFocus },
+            '&:hover': { backgroundColor: isDark ? colors.primaryOnDarkHover : colors.primaryFocus },
           },
           outlined: {
             borderColor: accent,
