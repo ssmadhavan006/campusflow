@@ -2,6 +2,8 @@ import React, { useState } from 'react';
 import { useNavigate } from 'react-router-dom';
 import { useAuth } from '../../context/AuthContext';
 import { usePageMeta } from '../../hooks/usePageMeta';
+import { DEPARTMENT_OPTIONS } from '../../utils/permissions';
+import { getErrorMessage } from '../../utils/errors';
 import {
   Box,
   Card,
@@ -56,8 +58,8 @@ export const CompleteProfile: React.FC = () => {
         section: user?.role === 'STUDENT' ? section.trim() : undefined,
       });
       navigate('/');
-    } catch (err: any) {
-      setError(err.response?.data?.message || 'Failed to update profile details.');
+    } catch (err) {
+      setError(getErrorMessage(err, 'Failed to update profile details.'));
     } finally {
       setLoading(false);
     }
@@ -85,14 +87,7 @@ export const CompleteProfile: React.FC = () => {
 
           {error && <Alert severity="error" sx={{ mb: 2 }}>{error}</Alert>}
 
-          {/*
-            noValidate: this Select's required-ness is already enforced by handleSubmit's
-            own check below, shown via the FormHelperText. Without noValidate, the browser's
-            native constraint-validation bubble for the hidden input MUI renders behind a
-            Select fires first, and — because that hidden input isn't visually where the
-            dropdown is — the bubble ends up overlapping the *next* field instead of this
-            one, which is confusing rather than helpful.
-          */}
+          {/* noValidate avoids MUI Select's hidden native input bubble misaligning over the next field. */}
           <form onSubmit={handleSubmit} noValidate>
             <FormControl fullWidth size="small" sx={{ mb: 2 }} required error={departmentMissing}>
               <InputLabel>Department</InputLabel>
@@ -105,13 +100,11 @@ export const CompleteProfile: React.FC = () => {
                 }}
                 onBlur={() => setDepartmentTouched(true)}
               >
-                <MenuItem value="CSE">Computer Science & Engineering (CSE)</MenuItem>
-                <MenuItem value="IT">Information Technology (IT)</MenuItem>
-                <MenuItem value="ECE">Electronics & Communication (ECE)</MenuItem>
-                <MenuItem value="EEE">Electrical & Electronics (EEE)</MenuItem>
-                <MenuItem value="MECH">Mechanical Engineering (MECH)</MenuItem>
-                <MenuItem value="CIVIL">Civil Engineering (CIVIL)</MenuItem>
-                <MenuItem value="MBA">Master of Business Administration (MBA)</MenuItem>
+                {DEPARTMENT_OPTIONS.map((dept) => (
+                  <MenuItem key={dept.value} value={dept.value}>
+                    {dept.label}
+                  </MenuItem>
+                ))}
               </Select>
               {departmentMissing && <FormHelperText>Department is required.</FormHelperText>}
             </FormControl>

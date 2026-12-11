@@ -5,6 +5,7 @@ import { Box, TextField, Button, Typography, Alert, CircularProgress, Link } fro
 import { AuthShell } from './AuthShell';
 import { usePageMeta } from '../../hooks/usePageMeta';
 import { type as type_ } from '../../theme/tokens';
+import { getErrorMessage } from '../../utils/errors';
 
 export const Register: React.FC = () => {
   const { register, login } = useAuth();
@@ -36,14 +37,11 @@ export const Register: React.FC = () => {
 
     setLoading(true);
     try {
-      await register({ email, passwordHash: password, name });
-      // No navigate() here — PublicOnlyRoute (wrapping this page) redirects once `user`
-      // lands in context from login(), and ProtectedRoute sends a profile-incomplete
-      // account (which a freshly registered one always is) on to /complete-profile from
-      // there. See PublicOnlyRoute's comment for why this page doesn't navigate itself.
+      await register({ email, password, name });
+      // PublicOnlyRoute owns the redirect once login() populates `user` in context.
       await login(email, password);
-    } catch (err: any) {
-      setError(err.response?.data?.message || err.message || 'Failed to create account.');
+    } catch (err) {
+      setError(getErrorMessage(err, 'Failed to create account.'));
       setLoading(false);
     }
   };

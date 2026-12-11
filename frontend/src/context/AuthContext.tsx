@@ -1,40 +1,28 @@
 import React, { createContext, useContext, useState, useEffect, useRef } from 'react';
-import { api, refreshSession, setAccessToken } from '../services/api';
+import { api, refreshSession, setAccessToken, setUnauthorizedHandler } from '../services/api';
 import { connectSocket, disconnectSocket } from '../services/socket';
+import { User } from '../types/domain';
+import { clearAllOnLogout } from '../utils/gateQueue';
 
-export interface User {
-  id: string;
-  email: string;
-  name: string;
-  role: 'STUDENT' | 'FACULTY' | 'HOD' | 'ADMIN';
+interface ProfileUpdatePayload {
+  name?: string;
   rollNumber?: string;
   department?: string;
   class?: string;
   section?: string;
   emailNotificationsEnabled?: boolean;
-  clubMembers?: {
-    clubId: string;
-    role: string;
-  }[];
 }
 
 interface AuthContextType {
   user: User | null;
   loading: boolean;
-  login: (email: string, passwordHash: string) => Promise<void>;
-  googleLogin: (token: string) => Promise<{ isNewUser: boolean }>;
-  register: (data: {
-    email: string;
-    passwordHash: string;
-    name: string;
-    rollNumber?: string;
-    department?: string;
-    class?: string;
-    section?: string;
-    role?: string;
-  }) => Promise<void>;
+  explicitLogout: boolean;
+  login: (email: string, password: string) => Promise<void>;
+  googleLogin: (token: string) => Promise<void>;
+  register: (data: { email: string; password: string; name: string }) => Promise<void>;
   logout: () => Promise<void>;
-  updateProfile: (data: { name?: string; rollNumber?: string; department?: string; class?: string; section?: string; emailNotificationsEnabled?: boolean }) => Promise<void>;
+  updateProfile: (data: ProfileUpdatePayload) => Promise<void>;
+  changePassword: (currentPassword: string, newPassword: string) => Promise<void>;
 }
 
 const AuthContext = createContext<AuthContextType | undefined>(undefined);
@@ -42,49 +30,43 @@ const AuthContext = createContext<AuthContextType | undefined>(undefined);
 export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children }) => {
   const [user, setUser] = useState<User | null>(null);
   const [loading, setLoading] = useState<boolean>(true);
-  // React StrictMode intentionally mounts this effect twice in development. Without this
-  // guard, both mounts would call restoreSession(), and even though refreshSession() now
-  // dedupes the underlying network call, the second mount would still needlessly redo
-  // /auth/me and connectSocket(). One restore attempt per app load is correct.
+  const [explicitLogout, setExplicitLogout] = useState<boolean>(false);
+  // Prevent React StrictMode's double-mount in dev from running restoreSession twice.
   const hasRestoredRef = useRef(false);
 
   useEffect(() => {
-    if (hasRestoredRef.current) {
-      return;
-    }
-    hasRestoredRef.current = true;
-
-    const restoreSession = async () => {
-      try {
-        await refreshSession();
-
-        const userRes = await api.get('/auth/me');
-        setUser(userRes.data.data.user);
-        connectSocket();
-      } catch (error) {
-        setUser(null);
-      } finally {
-        setLoading(false);
-      }
-    };
-
-    restoreSession();
-
-    const handleUnauthorized = () => {
+    setUnauthorizedHandler(() => {
       setUser(null);
       setAccessToken(null);
       disconnectSocket();
-    };
+      clearAllOnLogout().catch(() => undefined);
+    });
 
-    window.addEventListener('auth:unauthorized', handleUnauthorized);
+    if (!hasRestoredRef.current) {
+      hasRestoredRef.current = true;
+      (async () => {
+        try {
+          await refreshSession();
+          const userRes = await api.get('/auth/me');
+          setUser(userRes.data.data.user);
+          connectSocket();
+        } catch {
+          setUser(null);
+        } finally {
+          setLoading(false);
+        }
+      })();
+    }
+
     return () => {
-      window.removeEventListener('auth:unauthorized', handleUnauthorized);
+      setUnauthorizedHandler(null);
     };
   }, []);
 
-  const login = async (email: string, passwordHash: string) => {
-    const res = await api.post('/auth/login', { email, password: passwordHash });
+  const login = async (email: string, password: string) => {
+    const res = await api.post('/auth/login', { email, password });
     const { user: loggedInUser, accessToken } = res.data.data;
+    setExplicitLogout(false);
     setAccessToken(accessToken);
     setUser(loggedInUser);
     connectSocket();
@@ -92,33 +74,16 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
 
   const googleLogin = async (token: string) => {
     const res = await api.post('/auth/google-login', { token });
-    const { user: loggedInUser, accessToken, isNewUser } = res.data.data;
+    const { user: loggedInUser, accessToken } = res.data.data;
+    setExplicitLogout(false);
     setAccessToken(accessToken);
     setUser(loggedInUser);
     connectSocket();
-    return { isNewUser };
   };
 
-  const register = async (data: {
-    email: string;
-    passwordHash: string;
-    name: string;
-    rollNumber?: string;
-    department?: string;
-    class?: string;
-    section?: string;
-    role?: string;
-  }) => {
-    await api.post('/auth/register', {
-      email: data.email,
-      password: data.passwordHash,
-      name: data.name,
-      rollNumber: data.rollNumber,
-      department: data.department,
-      class: data.class,
-      section: data.section,
-      role: data.role,
-    });
+  const register = async (data: { email: string; password: string; name: string }) => {
+    setExplicitLogout(false);
+    await api.post('/auth/register', data);
   };
 
   const logout = async () => {
@@ -127,19 +92,27 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
     } catch (err) {
       console.error('Logout error:', err);
     } finally {
+      setExplicitLogout(true);
       setUser(null);
       setAccessToken(null);
       disconnectSocket();
+      clearAllOnLogout().catch(() => undefined);
     }
   };
 
-  const updateProfile = async (data: { name?: string; rollNumber?: string; department?: string; class?: string; section?: string; emailNotificationsEnabled?: boolean }) => {
+  const updateProfile = async (data: ProfileUpdatePayload) => {
     const res = await api.put('/users/profile', data);
     setUser(res.data.data.user);
   };
 
+  const changePassword = async (currentPassword: string, newPassword: string) => {
+    await api.post('/auth/change-password', { currentPassword, newPassword });
+  };
+
   return (
-    <AuthContext.Provider value={{ user, loading, login, googleLogin, register, logout, updateProfile }}>
+    <AuthContext.Provider
+      value={{ user, loading, explicitLogout, login, googleLogin, register, logout, updateProfile, changePassword }}
+    >
       {children}
     </AuthContext.Provider>
   );

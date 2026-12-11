@@ -14,10 +14,30 @@ import {
 import { AuthShell } from './AuthShell';
 import { usePageMeta } from '../../hooks/usePageMeta';
 import { type as type_ } from '../../theme/tokens';
+import { getErrorMessage } from '../../utils/errors';
+
+interface GoogleCredentialResponse {
+  credential: string;
+}
+
+interface GoogleIdentityApi {
+  accounts: {
+    id: {
+      initialize: (config: {
+        client_id: string;
+        callback: (response: GoogleCredentialResponse) => void;
+      }) => void;
+      renderButton: (
+        parent: HTMLElement | null,
+        options: { theme: string; size: string; width: string; shape: string }
+      ) => void;
+    };
+  };
+}
 
 declare global {
   interface Window {
-    google: any;
+    google?: GoogleIdentityApi;
   }
 }
 
@@ -28,34 +48,22 @@ export const Login: React.FC = () => {
 
   const [error, setError] = useState<string | null>(null);
   const [googleLoading, setGoogleLoading] = useState(false);
-  /** Google sign-in is optional. When it isn't configured or can't load, the form
-   *  alone must still work — so this only hides the button, it never blocks the page. */
+  // Google sign-in is optional; when unconfigured or blocked, password login still works.
   const [googleAvailable, setGoogleAvailable] = useState(true);
 
   const [email, setEmail] = useState('');
   const [password, setPassword] = useState('');
   const [submitting, setSubmitting] = useState(false);
 
-  // Neither callback below navigates on success. PublicOnlyRoute (wrapping this page)
-  // is the sole place that redirects once `user` lands in context — see its comment for
-  // why: two places reacting to the same auth-state update by both calling navigate()
-  // raced and could land on the wrong route. A new Google user needing to complete
-  // their profile is caught by ProtectedRoute the moment that redirect lands them on
-  // any protected page, so no special-casing is needed here either. On failure,
-  // `submitting`/`googleLoading` reset so the form is usable again; on success they
-  // deliberately stay true so the form doesn't flash back to idle right before the
-  // redirect unmounts it.
-
-  // The Google callback closes over googleLogin; a ref keeps the identity stable so the
-  // effect below doesn't need to re-register the button.
-  const handleGoogleCallbackRef = useRef<(response: any) => void>();
-  handleGoogleCallbackRef.current = async (response: any) => {
+  // PublicOnlyRoute owns post-login navigation; keep callback ref stable so GSI initializes once.
+  const handleGoogleCallbackRef = useRef<(response: GoogleCredentialResponse) => void>();
+  handleGoogleCallbackRef.current = async (response: GoogleCredentialResponse) => {
     setError(null);
     setGoogleLoading(true);
     try {
       await googleLogin(response.credential);
-    } catch (err: any) {
-      setError(err.response?.data?.message || err.message || 'Authentication failed.');
+    } catch (err) {
+      setError(getErrorMessage(err, 'Authentication failed.'));
       setGoogleLoading(false);
     }
   };
@@ -66,25 +74,25 @@ export const Login: React.FC = () => {
     setSubmitting(true);
     try {
       await login(email, password);
-    } catch (err: any) {
-      setError(err.response?.data?.message || err.message || 'Invalid email or password.');
+    } catch (err) {
+      setError(getErrorMessage(err, 'Invalid email or password.'));
       setSubmitting(false);
     }
   };
 
   useEffect(() => {
-    const clientId = (import.meta as any).env.VITE_GOOGLE_CLIENT_ID;
-    if (!clientId) {
+    const clientId = (import.meta.env.VITE_GOOGLE_CLIENT_ID as string | undefined)?.trim();
+    if (!clientId || clientId.startsWith('your_')) {
       setGoogleAvailable(false);
       return;
     }
 
     const initialize = () => {
-      window.google.accounts.id.initialize({
+      window.google?.accounts.id.initialize({
         client_id: clientId,
-        callback: (response: any) => handleGoogleCallbackRef.current?.(response),
+        callback: (response) => handleGoogleCallbackRef.current?.(response),
       });
-      window.google.accounts.id.renderButton(document.getElementById('google-signin-button'), {
+      window.google?.accounts.id.renderButton(document.getElementById('google-signin-button'), {
         theme: 'outline',
         size: 'large',
         width: '100%',
@@ -97,8 +105,7 @@ export const Login: React.FC = () => {
       return;
     }
 
-    // The GSI script is loaded async in index.html; poll briefly, then give up
-    // quietly rather than showing an error for a feature the user may not need.
+    // GSI script loads async in index.html; poll briefly then hide the button if unavailable.
     let attempts = 0;
     const timer = setInterval(() => {
       attempts += 1;
@@ -154,8 +161,13 @@ export const Login: React.FC = () => {
           value={password}
           onChange={(e) => setPassword(e.target.value)}
           disabled={submitting}
-          sx={{ mb: 3 }}
+          sx={{ mb: 1.5 }}
         />
+        <Box sx={{ display: 'flex', justifyContent: 'flex-end', mb: 2.5 }}>
+          <Link component={RouterLink} to="/forgot-password" sx={{ ...type_.caption }}>
+            Forgot password?
+          </Link>
+        </Box>
         <Button type="submit" variant="contained" fullWidth size="large" disabled={submitting}>
           {submitting ? <CircularProgress size={20} color="inherit" /> : 'Sign in'}
         </Button>
