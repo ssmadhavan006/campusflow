@@ -65,6 +65,7 @@ model User {
   approvedODs   ODLetter[]     @relation("FacultyApprovals")
   approvals     EventApproval[]
   refreshTokens RefreshToken[]
+  authTokens    AuthToken[]
   auditLogs     AuditLog[]
   notifications Notification[]
 
@@ -79,6 +80,7 @@ model Club {
   id          String       @id @default(uuid())
   name        String       @unique
   description String?
+  department  String?
   createdById String
   createdBy   User         @relation("ClubCreator", fields: [createdById], references: [id])
   createdAt   DateTime     @default(now())
@@ -103,13 +105,15 @@ model ClubMember {
 }
 
 model Event {
-  id             String         @id @default(uuid())
-  title          String
-  description    String
-  date           DateTime
-  duration       Int            // in minutes
-  location       String
-  capacity       Int
+  id                   String         @id @default(uuid())
+  title                String
+  description          String
+  date                 DateTime
+  registrationDeadline DateTime?
+  duration             Int            // in minutes
+  location             String
+  category             String?
+  capacity             Int
   remainingSeats Int
   isPaid         Boolean        @default(false)
   price          Decimal        @default(0.00) @db.Decimal(10, 2)
@@ -193,7 +197,18 @@ model Attendance {
   volunteerId    String
   volunteer      User         @relation("VolunteerScans", fields: [volunteerId], references: [id])
   deviceId       String?
+  clientScanId   String?      @unique
   createdAt      DateTime     @default(now())
+
+  @@index([eventId])
+}
+
+model RevokedAttendance {
+  id             String   @id @default(uuid())
+  registrationId String   @unique
+  eventId        String
+  clientScanId   String?  @unique
+  revokedAt      DateTime @default(now())
 
   @@index([eventId])
 }
@@ -222,9 +237,13 @@ model ODLetter {
   facultyId         String
   faculty           User         @relation("FacultyApprovals", fields: [facultyId], references: [id])
   approvalTimestamp DateTime     @default(now())
-  filePath          String
+  filePath          String?
   verificationId    String       @unique
+  referenceNumber   String?      @unique
+  academicTerm      String?
   revoked           Boolean      @default(false)
+  revocationReason  String?
+  revokedAt         DateTime?
   createdAt         DateTime     @default(now())
 
   @@index([eventId])
@@ -256,6 +275,19 @@ model RefreshToken {
   revoked            Boolean  @default(false)
   createdAt          DateTime @default(now())
   updatedAt          DateTime @updatedAt
+
+  @@index([userId])
+  @@index([expiresAt])
+}
+
+model AuthToken {
+  id        String    @id @default(uuid())
+  userId    String
+  user      User      @relation(fields: [userId], references: [id], onDelete: Cascade)
+  tokenHash String    @unique
+  expiresAt DateTime
+  usedAt    DateTime?
+  createdAt DateTime  @default(now())
 
   @@index([userId])
   @@index([expiresAt])

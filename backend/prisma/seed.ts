@@ -69,10 +69,11 @@ async function main() {
   } else {
     const cseDept = await prisma.club.upsert({
       where: { name: 'Department of CSE' },
-      update: {},
+      update: { department: 'CSE' },
       create: {
         name: 'Department of CSE',
         description: 'Official Department of Computer Science and Engineering.',
+        department: 'CSE',
         createdById: primaryAdmin.id,
       },
     });
