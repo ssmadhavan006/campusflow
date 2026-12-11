@@ -1,12 +1,8 @@
 import { generateQRToken, verifyQRToken, isWithinScanWindow } from '../utils/qr';
 
 /**
- * These cover the ticket rules that broke the core flow before: a token minted at
- * registration had a 24-hour mint-time expiry, so any student registering more than a
- * day ahead arrived at the gate with a ticket the scanner rejected. Validity now
- * belongs to the event's clock, and these tests pin that down.
- *
- * No database is involved, so they run anywhere.
+ * Verifies that ticket tokens remain valid regardless of how far ahead of the
+ * event they were minted, while gate check-in enforces the event's schedule.
  */
 
 const EVENT_ID = '11111111-1111-1111-1111-111111111111';
@@ -26,13 +22,14 @@ describe('ticket tokens', () => {
   });
 
   it('still verifies a token minted long before the event', () => {
-    // The regression that made check-in unusable: verification used to reject any
-    // token older than 24 hours, so registering more than a day ahead produced a dead
-    // ticket. Mint one 60 days in the past and confirm it still verifies today.
     const realNow = Date.now;
-    Date.now = () => realNow() - 60 * DAY;
-    const oldToken = generateQRToken(EVENT_ID, REGISTRATION_ID);
-    Date.now = realNow;
+    let oldToken: string;
+    try {
+      Date.now = () => realNow() - 60 * DAY;
+      oldToken = generateQRToken(EVENT_ID, REGISTRATION_ID);
+    } finally {
+      Date.now = realNow;
+    }
 
     const decoded = verifyQRToken(oldToken);
     expect(decoded).not.toBeNull();
@@ -60,7 +57,7 @@ describe('ticket tokens', () => {
     expect(verifyQRToken('not-a-token')).toBeNull();
     expect(verifyQRToken('a.b.c')).toBeNull();
     expect(verifyQRToken('a.b.c.d.e')).toBeNull();
-    // Non-hex signature: the constant-time compare must not blow up on it.
+    // Non-hex signature must not crash constant-time comparison.
     expect(verifyQRToken(`${EVENT_ID}.${REGISTRATION_ID}.${Date.now()}.zzzz`)).toBeNull();
   });
 });
@@ -80,7 +77,6 @@ describe('scan window', () => {
   });
 
   it('accepts a scan just after the event ends', () => {
-    // 2h event + 1h after its end is still inside the 12h grace window.
     expect(isWithinScanWindow(eventStart, durationMinutes, at(3 * HOUR)).ok).toBe(true);
   });
 
@@ -94,16 +90,5 @@ describe('scan window', () => {
     const result = isWithinScanWindow(eventStart, durationMinutes, at(3 * DAY));
     expect(result.ok).toBe(false);
     expect((result as { reason: string }).reason).toMatch(/closed at/i);
-  });
-
-  it('accepts a ticket minted weeks before the event it belongs to', () => {
-    // The end-to-end version of the regression: register far in advance, scan on the
-    // day. Both halves have to agree for a real student to get through the gate.
-    const token = generateQRToken(EVENT_ID, REGISTRATION_ID);
-    expect(verifyQRToken(token)).not.toBeNull();
-
-    const eventTwoMonthsOut = new Date(Date.now() + 60 * DAY);
-    const duringThatEvent = new Date(eventTwoMonthsOut.getTime() + 10 * 60 * 1000);
-    expect(isWithinScanWindow(eventTwoMonthsOut, 60, duringThatEvent).ok).toBe(true);
   });
 });

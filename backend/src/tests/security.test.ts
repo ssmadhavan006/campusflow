@@ -1,20 +1,23 @@
 import { describe, it, expect } from '@jest/globals';
-import { PrismaClient } from '@prisma/client';
+import { prisma } from '../config/db';
 import { AuthService } from '../modules/auth/auth.service';
-
-const prisma = new PrismaClient();
 
 describe('Refresh Token Rotation & Theft Prevention Test', () => {
   let userId: string | undefined;
 
   afterEach(async () => {
     if (userId) {
-      await prisma.user.delete({ where: { id: userId } }).catch(() => {});
+      await prisma.auditLog.deleteMany({ where: { userId } });
+      await prisma.user.deleteMany({ where: { id: userId } });
       userId = undefined;
     }
   });
 
-  it('should rotate active tokens, block replay attempts, and revoke all sessions', async () => {
+  afterAll(async () => {
+    await prisma.$disconnect();
+  });
+
+  it('rotates active tokens, blocks replay attempts, and revokes all sessions', async () => {
     const email = `test-sec-${Date.now()}@campusflow.com`;
     const name = 'Security Test User';
     const password = 'password123';
@@ -26,11 +29,6 @@ describe('Refresh Token Rotation & Theft Prevention Test', () => {
     });
     userId = user.id;
 
-    await prisma.user.update({
-      where: { id: user.id },
-      data: { isVerified: true },
-    });
-
     const loginRes = await AuthService.login(email, password);
     const t1 = loginRes.refreshToken;
 
@@ -41,21 +39,16 @@ describe('Refresh Token Rotation & Theft Prevention Test', () => {
     const refreshRes = await AuthService.refresh(t1);
     const t2 = refreshRes.refreshToken;
 
-    const t1RecordPost = await prisma.refreshToken.findUnique({ where: { token: t1 } });
-    const t2RecordPost = await prisma.refreshToken.findUnique({ where: { token: t2 } });
+    const [t1RecordPost, t2RecordPost] = await Promise.all([
+      prisma.refreshToken.findUnique({ where: { token: t1 } }),
+      prisma.refreshToken.findUnique({ where: { token: t2 } }),
+    ]);
 
     expect(t1RecordPost?.revoked).toBe(true);
     expect(t1RecordPost?.replacedByTokenId).toBe(t2RecordPost?.id);
     expect(t2RecordPost?.revoked).toBe(false);
 
-    let attackFailed = false;
-    try {
-      await AuthService.refresh(t1);
-    } catch (err: any) {
-      attackFailed = true;
-      expect(err.message).toContain('Security alert');
-    }
-    expect(attackFailed).toBe(true);
+    await expect(AuthService.refresh(t1)).rejects.toThrow('Security alert');
 
     const activeTokens = await prisma.refreshToken.findMany({
       where: { userId: user.id, revoked: false },
@@ -67,5 +60,4 @@ describe('Refresh Token Rotation & Theft Prevention Test', () => {
     });
     expect(theftLogs.length).toBe(1);
   });
-
 });
