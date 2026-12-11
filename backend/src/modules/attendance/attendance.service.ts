@@ -1,131 +1,178 @@
 import { prisma } from '../../config/db';
-import { verifyQRToken, isWithinScanWindow } from '../../utils/qr';
+import { verifyQRToken, isWithinScanWindow, getScanWindowBounds } from '../../utils/qr';
 import { logAudit } from '../../utils/audit';
-import { Role, RegistrationStatus } from '@prisma/client';
-import { getEventManagementContext } from '../../utils/eventAuthz';
+import { EventStatus, Prisma, Role, RegistrationStatus } from '@prisma/client';
+import {
+  assertCanManageEvent,
+  canScanEvent,
+  normalizeDepartment,
+  resolveTargetUserId,
+} from '../../domain/authz';
+import { ATTENDANCE_SCANNABLE_STATUSES } from '../events/events.utils';
+import { emitToEvent } from '../../realtime/socket';
+import { BadRequestError, ConflictError, ForbiddenError, NotFoundError } from '../../utils/errors';
+
+const MAX_BATCH_SYNC_LATE_MS = 48 * 60 * 60 * 1000;
+const MAX_CLOCK_SKEW_MS = 5 * 60 * 1000;
+
+export interface BatchScanInput {
+  clientScanId: string;
+  qrToken: string;
+  scannedAt: string;
+  deviceId?: string;
+}
+
+export interface BatchScanResult {
+  clientScanId: string;
+  status: 'RECORDED' | 'ALREADY_SCANNED' | 'REJECTED';
+  reason?: string;
+}
+
+const ATTENDANCE_INCLUDE = {
+  volunteer: { select: { name: true } },
+  registration: {
+    include: {
+      student: { select: { name: true, rollNumber: true, department: true } },
+    },
+  },
+} as const;
 
 export class AttendanceService {
-  static async assignVolunteer(eventId: string, userId: string, assignedById: string) {
-    const event = await prisma.event.findUnique({ where: { id: eventId } });
-    if (!event) throw new Error('Event not found.');
+  static async getMyScannableEvents(userId: string, role: Role) {
+    const where: Prisma.EventWhereInput = {
+      status: { in: [...ATTENDANCE_SCANNABLE_STATUSES] },
+    };
 
-    const assignerUser = await prisma.user.findUnique({ where: { id: assignedById } });
-    if (!assignerUser) throw new Error('Assigner not found.');
-
-    const club = await prisma.club.findUnique({ where: { id: event.clubId } });
-    const isCoordinator = club?.createdById === assignedById;
-
-    const assignerMembership = await prisma.clubMember.findUnique({
-      where: { clubId_userId: { clubId: event.clubId, userId: assignedById } }
-    });
-    const isLeader = assignerMembership?.role === 'HOD' || assignerMembership?.role === 'FACULTY';
-
-    const isCoHost = await prisma.eventCoHost.findUnique({
-      where: { eventId_userId: { eventId, userId: assignedById } }
-    }) !== null;
-
-    if (
-      event.organizerId !== assignedById &&
-      !isCoHost &&
-      !isCoordinator &&
-      !isLeader &&
-      assignerUser.role !== Role.ADMIN
-    ) {
-      throw new Error('Only the event organizer, co-host, club coordinator, HOD, Faculty, or admin can assign volunteers.');
+    if (role !== Role.ADMIN) {
+      const user =
+        role === Role.HOD
+          ? await prisma.user.findUnique({ where: { id: userId }, select: { department: true } })
+          : null;
+      const hodDept = normalizeDepartment(user?.department);
+      where.OR = [
+        { organizerId: userId },
+        { club: { createdById: userId } },
+        { coHosts: { some: { userId } } },
+        { volunteers: { some: { userId } } },
+        { club: { members: { some: { userId, role: { in: ['LEADER', 'CO_LEADER', 'COORDINATOR', 'FACULTY', 'HOD'] } } } } },
+        ...(role === Role.HOD && hodDept
+          ? [{ club: { department: { equals: hodDept, mode: 'insensitive' as const } } }]
+          : []),
+      ];
     }
 
-    const volunteerUser = await prisma.user.findUnique({ where: { id: userId } });
-    if (!volunteerUser) throw new Error('User not found.');
-
-    const volunteerMembership = await prisma.clubMember.findUnique({
-      where: { clubId_userId: { clubId: event.clubId, userId } }
+    return prisma.event.findMany({
+      where,
+      select: {
+        id: true,
+        title: true,
+        date: true,
+        duration: true,
+        location: true,
+        status: true,
+        club: { select: { name: true } },
+      },
+      orderBy: { date: 'asc' },
+      take: 50,
     });
+  }
 
-    const isCoHostVolunteer = await prisma.eventCoHost.findUnique({
-      where: { eventId_userId: { eventId, userId } }
-    }) !== null;
-    if (!volunteerMembership && event.organizerId !== userId && !isCoHostVolunteer) {
-      throw new Error('Only members of the organizing club or co-hosts can be assigned as volunteers.');
+  static async assignVolunteer(
+    eventId: string,
+    target: { userId?: string; email?: string },
+    assignedById: string,
+    assignedByRole: Role
+  ) {
+    const event = await prisma.event.findUnique({ where: { id: eventId } });
+    if (!event) throw new NotFoundError('Event not found.');
+
+    await assertCanManageEvent(
+      event,
+      assignedById,
+      assignedByRole,
+      'Only the event organizer, co-host, club coordinator, HOD, Faculty, or admin can assign volunteers.'
+    );
+
+    const targetUserId = await resolveTargetUserId(target);
+
+    const [volunteerMembership, isCoHostVolunteer] = await Promise.all([
+      prisma.clubMember.findUnique({
+        where: { clubId_userId: { clubId: event.clubId, userId: targetUserId } },
+      }),
+      prisma.eventCoHost.findUnique({
+        where: { eventId_userId: { eventId, userId: targetUserId } },
+      }),
+    ]);
+
+    if (!volunteerMembership && event.organizerId !== targetUserId && !isCoHostVolunteer) {
+      throw new BadRequestError('Only members of the organizing club or co-hosts can be assigned as volunteers.');
     }
 
     const volunteer = await prisma.volunteer.upsert({
       where: {
-        eventId_userId: { eventId, userId },
+        eventId_userId: { eventId, userId: targetUserId },
       },
       update: {},
       create: {
         eventId,
-        userId,
+        userId: targetUserId,
         assignedById,
       },
     });
 
-    await logAudit(assignedById, 'VOLUNTEER_ASSIGN', 'Volunteer', volunteer.id, { eventId, userId });
+    await logAudit(assignedById, 'VOLUNTEER_ASSIGN', 'Volunteer', volunteer.id, {
+      eventId,
+      userId: targetUserId,
+    });
 
     return volunteer;
   }
 
-  static async scanAttendance(qrToken: string, volunteerId: string, deviceId: string | undefined) {
+  static async scanAttendance(
+    qrToken: string,
+    volunteerId: string,
+    volunteerRole: Role,
+    deviceId: string | undefined
+  ) {
     const decoded = verifyQRToken(qrToken);
     if (!decoded) {
-      throw new Error('Invalid QR Code signature.');
+      throw new BadRequestError('Invalid QR Code signature.');
     }
 
     const { eventId, registrationId } = decoded;
 
     const registration = await prisma.registration.findUnique({
       where: { id: registrationId },
-      include: { event: true, student: true },
+      include: { event: { include: { club: { select: { department: true } } } }, student: true },
     });
 
     if (!registration) {
-      throw new Error('Registration record not found.');
+      throw new NotFoundError('Registration record not found.');
     }
 
     if (registration.eventId !== eventId) {
-      throw new Error('Registration details mismatch.');
+      throw new BadRequestError('Registration details mismatch.');
     }
 
     if (registration.status !== RegistrationStatus.ACTIVE) {
-      throw new Error(`Registration is not active. Current status: ${registration.status}`);
+      throw new BadRequestError(`Registration is not active. Current status: ${registration.status}`);
     }
 
     const event = registration.event;
 
-    const validStates = ['APPROVED', 'REGISTRATION_CLOSED', 'ONGOING', 'COMPLETED'];
-    if (!validStates.includes(event.status)) {
-      throw new Error(`Cannot record attendance for event with status: ${event.status}`);
+    if (!ATTENDANCE_SCANNABLE_STATUSES.includes(event.status)) {
+      throw new BadRequestError(`Cannot record attendance for event with status: ${event.status}`);
     }
 
-    // Tickets are permanent, but only scannable around the event they belong to.
-    // See utils/qr.ts for why validity is bound to the event clock, not mint time.
     const window = isWithinScanWindow(event.date, event.duration);
     if (!window.ok) {
-      throw new Error(window.reason);
+      throw new BadRequestError(window.reason);
     }
 
-    const volunteerUser = await prisma.user.findUnique({ where: { id: volunteerId } });
-    const isAssignedVolunteer = await prisma.volunteer.findUnique({
-      where: { eventId_userId: { eventId, userId: volunteerId } }
-    }) !== null;
-
-    const isCoHostScanner = await prisma.eventCoHost.findUnique({
-      where: { eventId_userId: { eventId, userId: volunteerId } }
-    }) !== null;
-
-    const club = await prisma.club.findUnique({ where: { id: event.clubId } });
-    const isCoordinator = club?.createdById === volunteerId;
-
-    const hasScanPermission = 
-      isAssignedVolunteer || 
-      event.organizerId === volunteerId || 
-      isCoHostScanner || 
-      isCoordinator || 
-      volunteerUser?.role === Role.ADMIN ||
-      volunteerUser?.role === Role.HOD;
-
-    if (!hasScanPermission) {
-      throw new Error('You are not authorized to scan tickets for this event. Only assigned volunteers, hosts, co-hosts, coordinators, department heads, or admin can scan.');
+    if (!(await canScanEvent(event, volunteerId, volunteerRole))) {
+      throw new ForbiddenError(
+        'You are not authorized to scan tickets for this event. Only assigned volunteers, hosts, co-hosts, coordinators, department heads, or admin can scan.'
+      );
     }
 
     const existing = await prisma.attendance.findUnique({
@@ -133,7 +180,7 @@ export class AttendanceService {
     });
 
     if (existing) {
-      throw new Error('Duplicate scan! Attendance has already been recorded for this student.');
+      throw new ConflictError('Duplicate scan! Attendance has already been recorded for this student.');
     }
 
     const attendance = await prisma.attendance.create({
@@ -143,13 +190,7 @@ export class AttendanceService {
         volunteerId,
         deviceId,
       },
-      include: {
-        registration: {
-          include: {
-            student: { select: { name: true, rollNumber: true, department: true } },
-          },
-        },
-      },
+      include: ATTENDANCE_INCLUDE,
     });
 
     await logAudit(volunteerId, 'ATTENDANCE_SCAN', 'Attendance', attendance.id, {
@@ -158,36 +199,204 @@ export class AttendanceService {
       studentId: registration.studentId,
     });
 
+    emitToEvent(eventId, 'attendance:new', attendance);
+
     return attendance;
+  }
+
+  static async manualCheckIn(
+    eventId: string,
+    identifier: string,
+    volunteerId: string,
+    volunteerRole: Role
+  ) {
+    const event = await prisma.event.findUnique({
+      where: { id: eventId },
+      include: { club: { select: { department: true } } },
+    });
+    if (!event) throw new NotFoundError('Event not found.');
+
+    if (!ATTENDANCE_SCANNABLE_STATUSES.includes(event.status)) {
+      throw new BadRequestError(`Cannot record attendance for event with status: ${event.status}`);
+    }
+
+    const window = isWithinScanWindow(event.date, event.duration);
+    if (!window.ok) {
+      throw new BadRequestError(window.reason);
+    }
+
+    if (!(await canScanEvent(event, volunteerId, volunteerRole))) {
+      throw new ForbiddenError('You are not authorized to check in attendees for this event.');
+    }
+
+    const trimmed = identifier.trim();
+    const registration = await prisma.registration.findFirst({
+      where: {
+        eventId,
+        status: RegistrationStatus.ACTIVE,
+        student: {
+          OR: [
+            { email: { equals: trimmed.toLowerCase(), mode: 'insensitive' } },
+            { rollNumber: { equals: trimmed, mode: 'insensitive' } },
+          ],
+        },
+      },
+      include: { student: true },
+    });
+
+    if (!registration) {
+      throw new NotFoundError('No active registration matches that roll number or email.');
+    }
+
+    const existing = await prisma.attendance.findUnique({
+      where: { registrationId: registration.id },
+    });
+    if (existing) {
+      throw new ConflictError('Attendance has already been recorded for this student.');
+    }
+
+    const attendance = await prisma.attendance.create({
+      data: {
+        registrationId: registration.id,
+        eventId,
+        volunteerId,
+        deviceId: 'manual-lookup',
+      },
+      include: ATTENDANCE_INCLUDE,
+    });
+
+    await logAudit(volunteerId, 'ATTENDANCE_MANUAL_CHECKIN', 'Attendance', attendance.id, {
+      registrationId: registration.id,
+      eventId,
+      studentId: registration.studentId,
+    });
+
+    emitToEvent(eventId, 'attendance:new', attendance);
+    return attendance;
+  }
+
+  static async scanBatch(
+    eventId: string,
+    scans: BatchScanInput[],
+    volunteerId: string,
+    volunteerRole: Role,
+    now: Date = new Date()
+  ): Promise<BatchScanResult[]> {
+    const event = await prisma.event.findUnique({
+      where: { id: eventId },
+      include: { club: { select: { department: true } } },
+    });
+    if (!event) throw new NotFoundError('Event not found.');
+
+    if (!(await canScanEvent(event, volunteerId, volunteerRole))) {
+      throw new ForbiddenError('You are not authorized to scan tickets for this event.');
+    }
+
+    if (
+      event.status === EventStatus.ATTENDANCE_VERIFIED ||
+      event.status === EventStatus.OD_GENERATED
+    ) {
+      throw new BadRequestError('Attendance is already locked for OD processing.');
+    }
+
+    if (!ATTENDANCE_SCANNABLE_STATUSES.includes(event.status)) {
+      throw new BadRequestError(`Cannot sync attendance for event with status: ${event.status}`);
+    }
+
+    const { closesAt } = getScanWindowBounds(event.date, event.duration);
+    if (now.getTime() > closesAt.getTime() + MAX_BATCH_SYNC_LATE_MS) {
+      throw new BadRequestError('Offline sync window has expired for this event.');
+    }
+
+    const results: BatchScanResult[] = [];
+
+    for (const item of scans) {
+      const scannedAtDate = new Date(item.scannedAt);
+      if (isNaN(scannedAtDate.getTime()) || scannedAtDate.getTime() > now.getTime() + MAX_CLOCK_SKEW_MS) {
+        results.push({ clientScanId: item.clientScanId, status: 'REJECTED', reason: 'Invalid scan timestamp.' });
+        continue;
+      }
+
+      const window = isWithinScanWindow(event.date, event.duration, scannedAtDate);
+      if (!window.ok) {
+        results.push({ clientScanId: item.clientScanId, status: 'REJECTED', reason: window.reason });
+        continue;
+      }
+
+      const decoded = verifyQRToken(item.qrToken);
+      if (!decoded || decoded.eventId !== eventId) {
+        results.push({ clientScanId: item.clientScanId, status: 'REJECTED', reason: 'Invalid QR Code for this event.' });
+        continue;
+      }
+
+      const revoked = await prisma.revokedAttendance.findFirst({
+        where: {
+          OR: [{ registrationId: decoded.registrationId }, { clientScanId: item.clientScanId }],
+        },
+      });
+      if (revoked) {
+        results.push({
+          clientScanId: item.clientScanId,
+          status: 'REJECTED',
+          reason: 'Check-in was revoked by an organizer.',
+        });
+        continue;
+      }
+
+      const existing = await prisma.attendance.findFirst({
+        where: {
+          OR: [{ registrationId: decoded.registrationId }, { clientScanId: item.clientScanId }],
+        },
+      });
+      if (existing) {
+        results.push({ clientScanId: item.clientScanId, status: 'ALREADY_SCANNED' });
+        continue;
+      }
+
+      const registration = await prisma.registration.findUnique({
+        where: { id: decoded.registrationId },
+      });
+      if (!registration || registration.eventId !== eventId || registration.status !== RegistrationStatus.ACTIVE) {
+        results.push({
+          clientScanId: item.clientScanId,
+          status: 'REJECTED',
+          reason: 'Registration is missing or not active.',
+        });
+        continue;
+      }
+
+      const attendance = await prisma.attendance.create({
+        data: {
+          registrationId: decoded.registrationId,
+          eventId,
+          volunteerId,
+          deviceId: item.deviceId,
+          clientScanId: item.clientScanId,
+          scannedAt: scannedAtDate,
+        },
+        include: ATTENDANCE_INCLUDE,
+      });
+
+      await logAudit(volunteerId, 'ATTENDANCE_SCAN_BATCH', 'Attendance', attendance.id, {
+        registrationId: decoded.registrationId,
+        eventId,
+        clientScanId: item.clientScanId,
+      });
+
+      emitToEvent(eventId, 'attendance:new', attendance);
+      results.push({ clientScanId: item.clientScanId, status: 'RECORDED' });
+    }
+
+    return results;
   }
 
   static async getAttendanceStats(eventId: string, userId: string, role: Role) {
     const event = await prisma.event.findUnique({ where: { id: eventId } });
-    if (!event) throw new Error('Event not found.');
+    if (!event) throw new NotFoundError('Event not found.');
 
-    const club = await prisma.club.findUnique({ where: { id: event.clubId } });
-    const isCoordinator = club?.createdById === userId;
+    await assertCanManageEvent(event, userId, role, 'Not authorized to view attendance logs.');
 
-    const membership = await prisma.clubMember.findUnique({
-      where: { clubId_userId: { clubId: event.clubId, userId } }
-    });
-    const isLeader = membership?.role === 'HOD' || membership?.role === 'FACULTY';
-
-    const isCoHost = await prisma.eventCoHost.findUnique({
-      where: { eventId_userId: { eventId, userId } }
-    }) !== null;
-
-    if (
-      event.organizerId !== userId &&
-      !isCoHost &&
-      !isCoordinator &&
-      !isLeader &&
-      role !== Role.ADMIN
-    ) {
-      throw new Error('Not authorized to view attendance logs.');
-    }
-
-    const attendanceLogs = await prisma.attendance.findMany({
+    return prisma.attendance.findMany({
       where: { eventId },
       include: {
         volunteer: { select: { name: true, email: true } },
@@ -199,8 +408,6 @@ export class AttendanceService {
       },
       orderBy: { scannedAt: 'desc' },
     });
-
-    return attendanceLogs;
   }
 
   static async revokeAttendance(attendanceId: string, userId: string, role: Role) {
@@ -208,14 +415,30 @@ export class AttendanceService {
       where: { id: attendanceId },
       include: { event: true },
     });
-    if (!attendance) throw new Error('Attendance record not found.');
+    if (!attendance) throw new NotFoundError('Attendance record not found.');
 
-    const ctx = await getEventManagementContext(attendance.eventId, attendance.event.clubId, attendance.event.organizerId, userId, role);
-    if (!ctx.canManage) {
-      throw new Error('Not authorized to revoke attendance for this event.');
-    }
+    await assertCanManageEvent(
+      attendance.event,
+      userId,
+      role,
+      'Not authorized to revoke attendance for this event.'
+    );
 
-    await prisma.attendance.delete({ where: { id: attendanceId } });
+    await prisma.$transaction(async (tx) => {
+      await tx.attendance.delete({ where: { id: attendanceId } });
+      await tx.revokedAttendance.upsert({
+        where: { registrationId: attendance.registrationId },
+        create: {
+          registrationId: attendance.registrationId,
+          eventId: attendance.eventId,
+          clientScanId: attendance.clientScanId,
+        },
+        update: {
+          clientScanId: attendance.clientScanId,
+          revokedAt: new Date(),
+        },
+      });
+    });
 
     await logAudit(userId, 'ATTENDANCE_REVOKE', 'Attendance', attendanceId, {
       eventId: attendance.eventId,
@@ -225,20 +448,20 @@ export class AttendanceService {
 
   static async removeVolunteer(eventId: string, targetUserId: string, requesterId: string, role: Role) {
     const event = await prisma.event.findUnique({ where: { id: eventId } });
-    if (!event) throw new Error('Event not found.');
+    if (!event) throw new NotFoundError('Event not found.');
 
-    const ctx = await getEventManagementContext(eventId, event.clubId, event.organizerId, requesterId, role);
-    if (!ctx.canManage) {
-      throw new Error('Not authorized to remove volunteers for this event.');
-    }
+    await assertCanManageEvent(event, requesterId, role, 'Not authorized to remove volunteers for this event.');
 
     const volunteer = await prisma.volunteer.findUnique({
       where: { eventId_userId: { eventId, userId: targetUserId } },
     });
-    if (!volunteer) throw new Error('Volunteer assignment not found.');
+    if (!volunteer) throw new NotFoundError('Volunteer assignment not found.');
 
     await prisma.volunteer.delete({ where: { id: volunteer.id } });
 
-    await logAudit(requesterId, 'VOLUNTEER_REMOVE', 'Volunteer', volunteer.id, { eventId, userId: targetUserId });
+    await logAudit(requesterId, 'VOLUNTEER_REMOVE', 'Volunteer', volunteer.id, {
+      eventId,
+      userId: targetUserId,
+    });
   }
 }

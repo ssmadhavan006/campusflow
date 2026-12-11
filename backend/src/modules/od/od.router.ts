@@ -1,13 +1,13 @@
 import { Router } from 'express';
-import { ODController } from './od.controller';
+import { ODController, RevokeODSchema } from './od.controller';
 import { authenticate, authorize } from '../../middleware/auth.middleware';
+import { validate } from '../../middleware/validate.middleware';
 import { generalRateLimiter, writeRateLimiter } from '../../middleware/rateLimit.middleware';
 import { Role } from '@prisma/client';
 
 const router = Router();
 
-// Public verification of a printed OD letter. Intentionally unauthenticated and
-// rate-limited: the audience is a professor holding a piece of paper, not a user.
+// Public verification of a printed OD letter. Intentionally unauthenticated and rate-limited.
 router.get('/verify/:verificationId', generalRateLimiter, ODController.verify);
 
 router.post(
@@ -34,24 +34,11 @@ router.get(
   ODController.downloadConsolidated
 );
 router.post(
-  '/event/:eventId/regenerate',
-  authenticate,
-  authorize([Role.FACULTY, Role.HOD, Role.ADMIN]),
-  writeRateLimiter,
-  ODController.regenerateEvent
-);
-router.post(
-  '/regenerate/:verificationId',
-  authenticate,
-  authorize([Role.FACULTY, Role.HOD, Role.ADMIN]),
-  writeRateLimiter,
-  ODController.regenerateSingle
-);
-router.post(
   '/revoke/:verificationId',
   authenticate,
   authorize([Role.HOD, Role.ADMIN]),
   writeRateLimiter,
+  validate(RevokeODSchema),
   ODController.revoke
 );
 

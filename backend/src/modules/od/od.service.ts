@@ -1,47 +1,67 @@
 import { prisma } from '../../config/db';
 import { EventStatus, Role } from '@prisma/client';
 import crypto from 'crypto';
-import path from 'path';
 import { env } from '../../config/env';
 import { generateODPDFBuffer, generateConsolidatedODPDFBuffer, renderVerificationQR } from '../../utils/pdf';
 import { notifyUser } from '../../utils/notify';
-import { storageService } from '../../utils/storage';
 import { logAudit } from '../../utils/audit';
-import { getEventManagementContext } from '../../utils/eventAuthz';
+import { assertCanManageODs } from '../../domain/authz';
+import { OD_APPROVABLE_STATUSES } from '../events/events.utils';
+import { BadRequestError, ForbiddenError, NotFoundError } from '../../utils/errors';
+
+interface ActingUser {
+  id: string;
+  name: string;
+  role: Role;
+}
+
+export function computeAcademicTerm(date: Date): string {
+  const year = date.getUTCFullYear();
+  return date.getUTCMonth() <= 5 ? `${year}-EVEN` : `${year}-ODD`;
+}
+
+export function deriveDeptCode(studentDept?: string | null, clubDept?: string | null): string {
+  const raw = (studentDept || clubDept || '').trim().toUpperCase().replace(/[^A-Z0-9]/g, '');
+  return raw.slice(0, 8) || 'GEN';
+}
+
+function sanitizeRevocationReason(reason: string): string {
+  return Array.from(reason)
+    .filter((ch) => {
+      const code = ch.charCodeAt(0);
+      return code >= 32 && code !== 127;
+    })
+    .join('')
+    .trim()
+    .slice(0, 200);
+}
 
 export class ODService {
-  /** Public URL printed on (and encoded into the QR on) every OD certificate. */
   private static verificationUrl(verificationId: string) {
     return `${env.FRONTEND_URL.replace(/\/$/, '')}/verify/${verificationId}`;
   }
 
-  static async approveEventAndGenerateODs(eventId: string, facultyId: string) {
+  static async approveEventAndGenerateODs(eventId: string, faculty: ActingUser) {
     const event = await prisma.event.findUnique({
       where: { id: eventId },
-      include: { organizer: true },
+      include: { club: { select: { department: true } } },
     });
+    if (!event) throw new NotFoundError('Event not found.');
 
-    if (!event) throw new Error('Event not found.');
+    await assertCanManageODs(event, faculty.id, faculty.role);
 
-    if (
-      event.status !== EventStatus.ATTENDANCE_VERIFIED &&
-      event.status !== EventStatus.COMPLETED &&
-      event.status !== EventStatus.OD_GENERATED
-    ) {
-      throw new Error(`Cannot approve OD generation for event in status: ${event.status}`);
+    if (!OD_APPROVABLE_STATUSES.includes(event.status)) {
+      throw new BadRequestError(`Cannot approve OD generation for event in status: ${event.status}`);
     }
 
-    const faculty = await prisma.user.findUnique({ where: { id: facultyId } });
-    if (!faculty) throw new Error('Faculty coordinator not found.');
-
-    await logAudit(facultyId, 'OD_APPROVE_EVENT', 'Event', eventId);
+    await logAudit(faculty.id, 'OD_APPROVE_EVENT', 'Event', eventId);
 
     if (env.DISABLE_AUTO_OD_GENERATION) {
       const updatedEvent = await prisma.event.update({
         where: { id: eventId },
         data: { status: EventStatus.OD_GENERATED },
       });
-      await logAudit(facultyId, 'OD_GENERATION_SKIPPED_GLOBAL_DISABLE', 'Event', eventId);
+      await logAudit(faculty.id, 'OD_GENERATION_SKIPPED_GLOBAL_DISABLE', 'Event', eventId);
       return {
         message: 'Event attendance approved. Automatic OD generation is disabled globally by college policy.',
         event: updatedEvent,
@@ -51,99 +71,75 @@ export class ODService {
     const attendanceLogs = await prisma.attendance.findMany({
       where: { eventId },
       include: {
-        registration: {
-          include: {
-            student: true,
-          },
-        },
+        registration: { include: { student: true, odLetter: true } },
       },
     });
 
-    let generatedCount = 0;
-    const failedStudentIds: string[] = [];
+    const academicTerm = computeAcademicTerm(event.date);
+    const year = event.date.getUTCFullYear();
+    const pendingLogs = attendanceLogs.filter((l) => !l.registration.odLetter);
 
-    for (const log of attendanceLogs) {
-      const student = log.registration.student;
-      const registrationId = log.registrationId;
+    const { updatedEvent, issued } = await prisma.$transaction(async (tx) => {
+      const created: { studentId: string; verificationId: string }[] = [];
 
-      const existing = await prisma.oDLetter.findUnique({ where: { registrationId } });
-      if (existing) continue;
+      for (const log of pendingLogs) {
+        const student = log.registration.student;
+        const verificationId = crypto.randomBytes(8).toString('hex').toUpperCase();
+        const [{ seq }] = await tx.$queryRaw<[{ seq: bigint }]>`
+          SELECT nextval('od_reference_seq') AS seq
+        `;
+        const deptCode = deriveDeptCode(student.department, event.club.department);
+        const referenceNumber = `OD/${year}/${deptCode}/${String(seq).padStart(4, '0')}`;
 
-      const verificationId = crypto.randomBytes(8).toString('hex').toUpperCase();
-
-      const verificationUrl = this.verificationUrl(verificationId);
-      const odData = {
-        studentName: student.name,
-        rollNumber: student.rollNumber || 'N/A',
-        department: student.department || 'N/A',
-        eventName: event.title,
-        eventDate: event.date.toLocaleDateString(),
-        eventDuration: event.duration.toString(),
-        facultyName: faculty.name,
-        approvalTimestamp: new Date().toLocaleString(),
-        verificationId,
-        verificationUrl,
-        verificationQrDataUrl: await renderVerificationQR(verificationUrl),
-      };
-
-      try {
-        const pdfBuffer = await generateODPDFBuffer(odData);
-        const fileName = `od_letters/${verificationId}.pdf`;
-        await storageService.saveFile(fileName, pdfBuffer);
-
-        await prisma.oDLetter.create({
+        await tx.oDLetter.create({
           data: {
-            registrationId,
+            registrationId: log.registrationId,
             studentId: student.id,
             eventId,
-            facultyId,
-            filePath: fileName,
+            facultyId: faculty.id,
             verificationId,
+            referenceNumber,
+            academicTerm,
           },
         });
+        created.push({ studentId: student.id, verificationId });
+      }
 
-        await notifyUser(
-          student.id,
+      const nextEvent = await tx.event.update({
+        where: { id: eventId },
+        data: { status: EventStatus.OD_GENERATED },
+      });
+
+      return { updatedEvent: nextEvent, issued: created };
+    });
+
+    await Promise.all(
+      issued.map(({ studentId, verificationId }) =>
+        notifyUser(
+          studentId,
           'On-Duty letter available',
           `Your OD letter for "${event.title}" has been approved and is ready to download. Verification ID: ${verificationId}.`,
           { email: true }
-        );
+        ).catch((err) => console.error(`[OD_NOTIFY_ERROR] Failed for student ${studentId}:`, err))
+      )
+    );
 
-        generatedCount++;
-      } catch (err) {
-        console.error(`[OD_GEN_ERROR] Failed to generate OD for student ${student.id}:`, err);
-        failedStudentIds.push(student.id);
-      }
-    }
-
-    const updatedEvent = await prisma.event.update({
-      where: { id: eventId },
-      data: { status: EventStatus.OD_GENERATED },
+    await logAudit(faculty.id, 'OD_BATCH_GENERATE', 'Event', eventId, {
+      count: issued.length,
     });
 
-    await logAudit(facultyId, 'OD_BATCH_GENERATE', 'Event', eventId, { count: generatedCount, failed: failedStudentIds.length });
-
-    const message = failedStudentIds.length > 0
-      ? `Successfully approved event and generated ${generatedCount} OD letters. ${failedStudentIds.length} student(s) failed — retry by calling the endpoint again.`
-      : `Successfully approved event and generated ${generatedCount} OD letters.`;
-
     return {
-      message,
+      message: `Successfully approved event and issued ${issued.length} OD letter(s).`,
       event: updatedEvent,
-      generatedCount,
-      failedCount: failedStudentIds.length,
-      failedStudentIds,
+      generatedCount: issued.length,
+      failedCount: 0,
+      failedStudentIds: [],
     };
   }
 
   /**
-   * Public, unauthenticated lookup of a printed OD letter by the verification ID that
-   * appears on the certificate. This is what makes an OD "verifiable": a professor
-   * handed a printed letter can confirm it is genuine, current, and not revoked,
-   * without needing a CampusFlow account.
-   *
-   * Deliberately returns the minimum needed to corroborate the printed page — no
-   * emails, no IDs, no roll number — since anyone holding a verification ID can call it.
+   * Public unauthenticated lookup by verification ID printed on a certificate.
+   * Deliberately omits emails, IDs, and roll numbers.
    */
   static async verifyODLetter(verificationId: string) {
     const odLetter = await prisma.oDLetter.findUnique({
@@ -169,6 +165,10 @@ export class ODService {
       valid: !odLetter.revoked,
       revoked: odLetter.revoked,
       verificationId: odLetter.verificationId,
+      referenceNumber: odLetter.referenceNumber,
+      academicTerm: odLetter.academicTerm,
+      revocationReason: odLetter.revocationReason,
+      revokedAt: odLetter.revokedAt,
       studentName: odLetter.student.name,
       department: odLetter.student.department,
       eventTitle: odLetter.registration.event.title,
@@ -181,93 +181,92 @@ export class ODService {
     };
   }
 
-  static async getODLetterFilePath(verificationId: string, userId: string, role: Role) {
+  static async renderODLetterPdf(verificationId: string, userId: string, role: Role): Promise<Buffer> {
     const odLetter = await prisma.oDLetter.findUnique({
       where: { verificationId },
-      include: { registration: { include: { event: { include: { club: true } } } } },
-    });
-
-    if (!odLetter) {
-      throw new Error('OD Letter not found.');
-    }
-
-    if (odLetter.revoked) {
-      throw new Error('This OD Letter has been revoked and is no longer valid.');
-    }
-
-    if (role === Role.STUDENT) {
-      if (odLetter.studentId !== userId) {
-        throw new Error('Not authorized to access this OD Letter.');
-      }
-    } else {
-      const event = odLetter.registration.event;
-      const club = event.club;
-      const isCoordinator = club.createdById === userId;
-
-      const membership = await prisma.clubMember.findUnique({
-        where: { clubId_userId: { clubId: event.clubId, userId } }
-      });
-      const isLeader = membership?.role === 'HOD' || membership?.role === 'FACULTY';
-
-      const isCoHost = await prisma.eventCoHost.findUnique({
-        where: { eventId_userId: { eventId: event.id, userId } }
-      }) !== null;
-
-      if (
-        event.organizerId !== userId &&
-        !isCoHost &&
-        !isCoordinator &&
-        !isLeader &&
-        role !== Role.ADMIN
-      ) {
-        throw new Error('Not authorized to access this OD Letter.');
-      }
-    }
-
-    if (path.isAbsolute(odLetter.filePath)) {
-      return odLetter.filePath;
-    }
-
-    return storageService.getFilePath(odLetter.filePath);
-  }
-
-  static async getMyODs(studentId: string) {
-    return prisma.oDLetter.findMany({
-      where: { studentId },
       include: {
+        student: { select: { name: true, rollNumber: true, department: true } },
+        faculty: { select: { name: true } },
         registration: {
           include: {
-            event: {
-              include: {
-                club: { select: { name: true } },
-              },
-            },
+            event: { include: { club: { select: { department: true } } } },
           },
         },
       },
     });
+
+    if (!odLetter) {
+      throw new NotFoundError('OD Letter not found.');
+    }
+
+    if (odLetter.revoked) {
+      throw new BadRequestError('This OD Letter has been revoked and is no longer valid.');
+    }
+
+    if (role === Role.STUDENT) {
+      if (odLetter.studentId !== userId) {
+        throw new ForbiddenError('Not authorized to access this OD Letter.');
+      }
+    } else {
+      await assertCanManageODs(
+        odLetter.registration.event,
+        userId,
+        role,
+        'Not authorized to access this OD Letter.'
+      );
+    }
+
+    const verificationUrl = this.verificationUrl(odLetter.verificationId);
+    return generateODPDFBuffer({
+      studentName: odLetter.student.name,
+      rollNumber: odLetter.student.rollNumber || 'N/A',
+      department: odLetter.student.department || 'N/A',
+      eventName: odLetter.registration.event.title,
+      eventDate: odLetter.registration.event.date.toLocaleDateString(),
+      eventDuration: odLetter.registration.event.duration.toString(),
+      facultyName: odLetter.faculty.name,
+      approvalTimestamp: odLetter.approvalTimestamp.toLocaleString(),
+      verificationId: odLetter.verificationId,
+      referenceNumber: odLetter.referenceNumber ?? undefined,
+      academicTerm: odLetter.academicTerm ?? undefined,
+      verificationUrl,
+      verificationQrDataUrl: await renderVerificationQR(verificationUrl),
+    });
+  }
+
+  static async getMyODs(studentId: string, page: number = 1, limit: number = 10) {
+    const skip = (page - 1) * limit;
+    const [odLetters, total] = await Promise.all([
+      prisma.oDLetter.findMany({
+        where: { studentId },
+        include: {
+          registration: {
+            include: {
+              event: {
+                include: {
+                  club: { select: { name: true } },
+                },
+              },
+            },
+          },
+        },
+        orderBy: { approvalTimestamp: 'desc' },
+        skip,
+        take: limit,
+      }),
+      prisma.oDLetter.count({ where: { studentId } }),
+    ]);
+    return { odLetters, total, page };
   }
 
   static async getEventODs(eventId: string, userId: string, role: Role) {
-    const event = await prisma.event.findUnique({ where: { id: eventId } });
-    if (!event) throw new Error('Event not found.');
-
-    const club = await prisma.club.findUnique({ where: { id: event.clubId } });
-    const isCoordinator = club?.createdById === userId;
-
-    const membership = await prisma.clubMember.findUnique({
-      where: { clubId_userId: { clubId: event.clubId, userId } }
+    const event = await prisma.event.findUnique({
+      where: { id: eventId },
+      include: { club: { select: { department: true } } },
     });
-    const isLeader = membership?.role === 'HOD' || membership?.role === 'FACULTY';
+    if (!event) throw new NotFoundError('Event not found.');
 
-    if (
-      event.organizerId !== userId &&
-      !isCoordinator &&
-      !isLeader &&
-      role !== Role.ADMIN
-    ) {
-      throw new Error('Not authorized to view ODs for this event.');
-    }
+    await assertCanManageODs(event, userId, role, 'Not authorized to view ODs for this event.');
 
     return prisma.oDLetter.findMany({
       where: { eventId },
@@ -283,8 +282,7 @@ export class ODService {
       where: { id: eventId },
       include: {
         organizer: { select: { id: true, name: true } },
-        club: { select: { name: true, createdById: true } },
-        coHosts: { select: { userId: true } },
+        club: { select: { name: true, department: true } },
         approvals: {
           where: { approved: true },
           orderBy: { timestamp: 'desc' },
@@ -294,45 +292,21 @@ export class ODService {
       },
     });
 
-    if (!event) throw new Error('Event not found.');
+    if (!event) throw new NotFoundError('Event not found.');
 
-    const isCoHost = event.coHosts.some((ch) => ch.userId === userId);
-    const isDeptCreator = event.club.createdById === userId;
-
-    const membership = await prisma.clubMember.findUnique({
-      where: { clubId_userId: { clubId: event.clubId, userId } }
-    });
-    const isClubHOD = membership?.role === 'HOD';
-    const isClubFaculty = membership?.role === 'FACULTY';
-
-    if (
-      event.organizerId !== userId &&
-      !isCoHost &&
-      !isDeptCreator &&
-      !isClubHOD &&
-      !isClubFaculty &&
-      role !== Role.ADMIN
-    ) {
-      throw new Error('Not authorized to download OD letters for this event.');
-    }
+    await assertCanManageODs(event, userId, role, 'Not authorized to download OD letters for this event.');
 
     if (event.status !== EventStatus.OD_GENERATED) {
-      throw new Error('Consolidated OD letter is only available after HOD approval.');
+      throw new BadRequestError('Consolidated OD letter is only available after HOD approval.');
     }
 
-    // Fetch all checked in attendees
     const attendees = await prisma.attendance.findMany({
       where: { eventId },
       include: {
         registration: {
           include: {
             student: {
-              select: {
-                name: true,
-                rollNumber: true,
-                class: true,
-                section: true,
-              },
+              select: { name: true, rollNumber: true, class: true, section: true },
             },
           },
         },
@@ -348,10 +322,8 @@ export class ODService {
     }));
 
     const hodName = event.approvals[0]?.coordinator.name || 'Head of Department';
-    
 
-
-    const pdfBuffer = await generateConsolidatedODPDFBuffer({
+    return generateConsolidatedODPDFBuffer({
       eventName: event.title,
       eventDate: event.date.toLocaleDateString(),
       eventDuration: event.duration.toString(),
@@ -360,161 +332,47 @@ export class ODService {
       departmentName: event.club.name,
       students,
     });
-
-    return pdfBuffer;
   }
 
-  static async regenerateEventODs(eventId: string, userId: string, role: Role) {
-    const event = await prisma.event.findUnique({ where: { id: eventId } });
-    if (!event) throw new Error('Event not found.');
-
-    const ctx = await getEventManagementContext(eventId, event.clubId, event.organizerId, userId, role);
-    if (!ctx.canManage) throw new Error('Not authorized to regenerate OD letters for this event.');
-
-    const faculty = await prisma.user.findUnique({ where: { id: userId } });
-    if (!faculty) throw new Error('Faculty coordinator not found.');
-
-    const attendanceLogs = await prisma.attendance.findMany({
-      where: { eventId },
+  static async revokeOD(verificationId: string, userId: string, role: Role, reason: string) {
+    const odLetter = await prisma.oDLetter.findUnique({
+      where: { verificationId },
       include: {
-        registration: { include: { student: true, odLetter: true } },
+        registration: {
+          include: { event: { include: { club: { select: { department: true } } } } },
+        },
+      },
+    });
+    if (!odLetter) throw new NotFoundError('OD Letter not found.');
+
+    const event = odLetter.registration.event;
+    await assertCanManageODs(event, userId, role, 'Not authorized to revoke this OD Letter.');
+
+    if (odLetter.revoked) throw new BadRequestError('This OD Letter is already revoked.');
+
+    const cleanReason = sanitizeRevocationReason(reason);
+    if (cleanReason.length < 3) {
+      throw new BadRequestError('Revocation reason must be at least 3 characters.');
+    }
+
+    const updated = await prisma.oDLetter.update({
+      where: { id: odLetter.id },
+      data: {
+        revoked: true,
+        revocationReason: cleanReason,
+        revokedAt: new Date(),
       },
     });
 
-    let regeneratedCount = 0;
-    const failedStudentIds: string[] = [];
-
-    for (const log of attendanceLogs) {
-      const student = log.registration.student;
-      const existingLetter = log.registration.odLetter;
-
-      try {
-        const verificationId = existingLetter?.verificationId || crypto.randomBytes(8).toString('hex').toUpperCase();
-        const verificationUrl = this.verificationUrl(verificationId);
-        const odData = {
-          studentName: student.name,
-          rollNumber: student.rollNumber || 'N/A',
-          department: student.department || 'N/A',
-          eventName: event.title,
-          eventDate: event.date.toLocaleDateString(),
-          eventDuration: event.duration.toString(),
-          facultyName: faculty.name,
-          approvalTimestamp: new Date().toLocaleString(),
-          verificationId,
-          verificationUrl,
-          verificationQrDataUrl: await renderVerificationQR(verificationUrl),
-        };
-
-        const pdfBuffer = await generateODPDFBuffer(odData);
-        const fileName = `od_letters/${verificationId}.pdf`;
-        await storageService.saveFile(fileName, pdfBuffer);
-
-        if (existingLetter) {
-          await prisma.oDLetter.update({
-            where: { id: existingLetter.id },
-            data: { facultyId: userId, approvalTimestamp: new Date(), filePath: fileName },
-          });
-        } else {
-          await prisma.oDLetter.create({
-            data: {
-              registrationId: log.registrationId,
-              studentId: student.id,
-              eventId,
-              facultyId: userId,
-              filePath: fileName,
-              verificationId,
-            },
-          });
-        }
-
-        regeneratedCount++;
-      } catch (err) {
-        console.error(`[OD_REGEN_ERROR] Failed to regenerate OD for student ${student.id}:`, err);
-        failedStudentIds.push(student.id);
-      }
-    }
-
-    if (event.status !== EventStatus.OD_GENERATED) {
-      await prisma.event.update({ where: { id: eventId }, data: { status: EventStatus.OD_GENERATED } });
-    }
-
-    await logAudit(userId, 'OD_BATCH_REGENERATE', 'Event', eventId, { count: regeneratedCount, failed: failedStudentIds.length });
-
-    return {
-      message: `Regenerated ${regeneratedCount} OD letter(s).${failedStudentIds.length > 0 ? ` ${failedStudentIds.length} failed.` : ''}`,
-      regeneratedCount,
-      failedCount: failedStudentIds.length,
-    };
-  }
-
-  static async regenerateSingleOD(verificationId: string, userId: string, role: Role) {
-    const odLetter = await prisma.oDLetter.findUnique({
-      where: { verificationId },
-      include: { registration: { include: { student: true, event: { include: { club: true } } } } },
+    await logAudit(userId, 'OD_REVOKE', 'ODLetter', odLetter.id, {
+      eventId: event.id,
+      reason: cleanReason,
     });
-    if (!odLetter) throw new Error('OD Letter not found.');
-
-    const event = odLetter.registration.event;
-    const ctx = await getEventManagementContext(event.id, event.clubId, event.organizerId, userId, role);
-    if (!ctx.canManage) throw new Error('Not authorized to regenerate this OD Letter.');
-
-    const faculty = await prisma.user.findUnique({ where: { id: userId } });
-    if (!faculty) throw new Error('Faculty coordinator not found.');
-
-    const student = odLetter.registration.student;
-    const verificationUrl = this.verificationUrl(verificationId);
-    const odData = {
-      studentName: student.name,
-      rollNumber: student.rollNumber || 'N/A',
-      department: student.department || 'N/A',
-      eventName: event.title,
-      eventDate: event.date.toLocaleDateString(),
-      eventDuration: event.duration.toString(),
-      facultyName: faculty.name,
-      approvalTimestamp: new Date().toLocaleString(),
-      verificationId,
-      verificationUrl,
-      verificationQrDataUrl: await renderVerificationQR(verificationUrl),
-    };
-
-    const pdfBuffer = await generateODPDFBuffer(odData);
-    const fileName = `od_letters/${verificationId}.pdf`;
-    await storageService.saveFile(fileName, pdfBuffer);
-
-    const updated = await prisma.oDLetter.update({
-      where: { id: odLetter.id },
-      data: { facultyId: userId, approvalTimestamp: new Date(), filePath: fileName },
-    });
-
-    await logAudit(userId, 'OD_REGENERATE', 'ODLetter', odLetter.id, { eventId: event.id });
-
-    return updated;
-  }
-
-  static async revokeOD(verificationId: string, userId: string, role: Role) {
-    const odLetter = await prisma.oDLetter.findUnique({
-      where: { verificationId },
-      include: { registration: { include: { event: { include: { club: true } } } } },
-    });
-    if (!odLetter) throw new Error('OD Letter not found.');
-
-    const event = odLetter.registration.event;
-    const ctx = await getEventManagementContext(event.id, event.clubId, event.organizerId, userId, role);
-    if (!ctx.canManage) throw new Error('Not authorized to revoke this OD Letter.');
-
-    if (odLetter.revoked) throw new Error('This OD Letter is already revoked.');
-
-    const updated = await prisma.oDLetter.update({
-      where: { id: odLetter.id },
-      data: { revoked: true },
-    });
-
-    await logAudit(userId, 'OD_REVOKE', 'ODLetter', odLetter.id, { eventId: event.id });
 
     await notifyUser(
       odLetter.studentId,
       'On-Duty letter revoked',
-      `Your OD letter for "${event.title}" (verification ID ${verificationId}) has been revoked and is no longer valid.`,
+      `Your OD letter for "${event.title}" (verification ID ${verificationId}) has been revoked. Reason: ${cleanReason}`,
       { email: true }
     );
 

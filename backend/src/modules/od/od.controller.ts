@@ -1,110 +1,79 @@
-import { Request, Response, NextFunction } from 'express';
+import { Request, Response } from 'express';
+import { z } from 'zod';
 import { ODService } from './od.service';
-import fs from 'fs';
-import { wrapError } from '../../utils/errors';
+import { asyncHandler, NotFoundError } from '../../utils/errors';
+import { parsePagination } from '../../utils/pagination';
+
+export const RevokeODSchema = z.object({
+  body: z.object({
+    reason: z
+      .string()
+      .trim()
+      .min(3, 'Revocation reason must be at least 3 characters')
+      .max(200, 'Revocation reason cannot exceed 200 characters'),
+  }),
+});
 
 export class ODController {
-  /** Public — no authentication. See ODService.verifyODLetter. */
-  static async verify(req: Request, res: Response, next: NextFunction) {
-    try {
-      const result = await ODService.verifyODLetter(req.params.verificationId);
-      if (!result.found) {
-        return res.status(404).json({
-          status: 'fail',
-          message: 'No OD letter matches that verification ID.',
-        });
-      }
-      return res.status(200).json({ status: 'success', data: { letter: result } });
-    } catch (error: any) {
-      return next(wrapError(error));
+  static verify = asyncHandler(async (req: Request, res: Response) => {
+    const result = await ODService.verifyODLetter(req.params.verificationId);
+    if (!result.found) {
+      throw new NotFoundError('No OD letter matches that verification ID.');
     }
-  }
+    return res.status(200).json({ status: 'success', data: { letter: result } });
+  });
 
-  static async approve(req: Request, res: Response, next: NextFunction) {
-    try {
-      const result = await ODService.approveEventAndGenerateODs(req.params.eventId, req.user!.id);
-      return res.status(200).json({ status: 'success', data: result });
-    } catch (error: any) {
-      return next(wrapError(error));
-    }
-  }
+  static approve = asyncHandler(async (req: Request, res: Response) => {
+    const result = await ODService.approveEventAndGenerateODs(req.params.eventId, req.user!);
+    return res.status(200).json({ status: 'success', data: result });
+  });
 
-  static async download(req: Request, res: Response, next: NextFunction) {
-    try {
-      const filePath = await ODService.getODLetterFilePath(
-        req.params.verificationId,
-        req.user!.id,
-        req.user!.role
-      );
+  static download = asyncHandler(async (req: Request, res: Response) => {
+    const pdfBuffer = await ODService.renderODLetterPdf(
+      req.params.verificationId,
+      req.user!.id,
+      req.user!.role
+    );
+    res.setHeader('Content-Type', 'application/pdf');
+    res.setHeader('Content-Disposition', `attachment; filename="OD_${req.params.verificationId}.pdf"`);
+    res.setHeader('Cache-Control', 'private, max-age=3600');
+    res.setHeader('ETag', `"od-${req.params.verificationId}"`);
+    return res.send(pdfBuffer);
+  });
 
-      if (!fs.existsSync(filePath)) {
-        return res.status(404).json({ status: 'fail', message: 'PDF file not found on disk.' });
-      }
+  static getMy = asyncHandler(async (req: Request, res: Response) => {
+    const { page, limit } = parsePagination(req.query, { defaultLimit: 10, maxLimit: 100 });
+    const result = await ODService.getMyODs(req.user!.id, page, limit);
+    return res.status(200).json({
+      status: 'success',
+      data: { odLetters: result.odLetters, total: result.total, page: result.page },
+    });
+  });
 
-      return res.download(filePath, `OD_${req.params.verificationId}.pdf`);
-    } catch (error: any) {
-      return next(wrapError(error));
-    }
-  }
+  static getByEvent = asyncHandler(async (req: Request, res: Response) => {
+    const ods = await ODService.getEventODs(req.params.eventId, req.user!.id, req.user!.role);
+    return res.status(200).json({ status: 'success', data: { odLetters: ods } });
+  });
 
-  static async getMy(req: Request, res: Response, next: NextFunction) {
-    try {
-      const ods = await ODService.getMyODs(req.user!.id);
-      return res.status(200).json({ status: 'success', data: { odLetters: ods } });
-    } catch (error: any) {
-      return next(error);
-    }
-  }
+  static downloadConsolidated = asyncHandler(async (req: Request, res: Response) => {
+    const pdfBuffer = await ODService.getConsolidatedODPDF(
+      req.params.eventId,
+      req.user!.id,
+      req.user!.role
+    );
 
-  static async getByEvent(req: Request, res: Response, next: NextFunction) {
-    try {
-      const ods = await ODService.getEventODs(req.params.eventId, req.user!.id, req.user!.role);
-      return res.status(200).json({ status: 'success', data: { odLetters: ods } });
-    } catch (error: any) {
-      return next(wrapError(error));
-    }
-  }
+    res.setHeader('Content-Type', 'application/pdf');
+    res.setHeader('Content-Disposition', `attachment; filename=consolidated_od_${req.params.eventId}.pdf`);
+    return res.send(pdfBuffer);
+  });
 
-  static async downloadConsolidated(req: Request, res: Response, next: NextFunction) {
-    try {
-      const pdfBuffer = await ODService.getConsolidatedODPDF(
-        req.params.eventId,
-        req.user!.id,
-        req.user!.role
-      );
-
-      res.setHeader('Content-Type', 'application/pdf');
-      res.setHeader('Content-Disposition', `attachment; filename=consolidated_od_${req.params.eventId}.pdf`);
-      return res.send(pdfBuffer);
-    } catch (error: any) {
-      return next(wrapError(error));
-    }
-  }
-
-  static async regenerateEvent(req: Request, res: Response, next: NextFunction) {
-    try {
-      const result = await ODService.regenerateEventODs(req.params.eventId, req.user!.id, req.user!.role);
-      return res.status(200).json({ status: 'success', data: result });
-    } catch (error: any) {
-      return next(wrapError(error));
-    }
-  }
-
-  static async regenerateSingle(req: Request, res: Response, next: NextFunction) {
-    try {
-      const odLetter = await ODService.regenerateSingleOD(req.params.verificationId, req.user!.id, req.user!.role);
-      return res.status(200).json({ status: 'success', data: { odLetter } });
-    } catch (error: any) {
-      return next(wrapError(error));
-    }
-  }
-
-  static async revoke(req: Request, res: Response, next: NextFunction) {
-    try {
-      const odLetter = await ODService.revokeOD(req.params.verificationId, req.user!.id, req.user!.role);
-      return res.status(200).json({ status: 'success', data: { odLetter } });
-    } catch (error: any) {
-      return next(wrapError(error));
-    }
-  }
+  static revoke = asyncHandler(async (req: Request, res: Response) => {
+    const odLetter = await ODService.revokeOD(
+      req.params.verificationId,
+      req.user!.id,
+      req.user!.role,
+      req.body.reason
+    );
+    return res.status(200).json({ status: 'success', data: { odLetter } });
+  });
 }

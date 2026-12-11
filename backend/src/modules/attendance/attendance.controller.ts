@@ -1,8 +1,7 @@
-import { Request, Response, NextFunction } from 'express';
+import { Request, Response } from 'express';
 import { AttendanceService } from './attendance.service';
 import { z } from 'zod';
-import { prisma } from '../../config/db';
-import { wrapError } from '../../utils/errors';
+import { asyncHandler } from '../../utils/errors';
 
 export const AssignVolunteerSchema = z.object({
   body: z.object({
@@ -18,63 +17,101 @@ export const ScanAttendanceSchema = z.object({
   }),
 });
 
+export const ManualCheckInSchema = z.object({
+  body: z.object({
+    eventId: z.string().uuid('Invalid Event ID'),
+    identifier: z.string().trim().min(2, 'Enter a roll number or email'),
+  }),
+});
+
+export const ScanBatchSchema = z.object({
+  body: z.object({
+    eventId: z.string().uuid('Invalid Event ID'),
+    scans: z
+      .array(
+        z.object({
+          clientScanId: z.string().min(8).max(128),
+          qrToken: z.string().min(10),
+          scannedAt: z.string().refine((val) => !isNaN(Date.parse(val)), { message: 'Invalid scannedAt timestamp' }),
+          deviceId: z.string().max(128).optional(),
+        })
+      )
+      .min(1)
+      .max(200),
+  }),
+});
+
 export class AttendanceController {
-  static async assign(req: Request, res: Response, next: NextFunction) {
-    try {
-      const { userId, email } = req.body;
-      let targetUserId = userId;
-      if (email) {
-        const user = await prisma.user.findUnique({
-          where: { email: email.toLowerCase() }
-        });
-        if (!user) {
-          return res.status(404).json({ status: 'fail', message: 'User not found. Ensure they have registered an account.' });
-        }
-        targetUserId = user.id;
-      } else if (!targetUserId) {
-        return res.status(400).json({ status: 'fail', message: 'Either email or userId is required.' });
-      }
-      const volunteer = await AttendanceService.assignVolunteer(req.params.eventId, targetUserId, req.user!.id);
-      return res.status(201).json({ status: 'success', data: { volunteer } });
-    } catch (error: any) {
-      return next(wrapError(error));
-    }
-  }
+  static myScannableEvents = asyncHandler(async (req: Request, res: Response) => {
+    const events = await AttendanceService.getMyScannableEvents(req.user!.id, req.user!.role);
+    return res.status(200).json({ status: 'success', data: { events } });
+  });
 
-  static async scan(req: Request, res: Response, next: NextFunction) {
-    try {
-      const { qrToken, deviceId } = req.body;
-      const attendance = await AttendanceService.scanAttendance(qrToken, req.user!.id, deviceId);
-      return res.status(201).json({ status: 'success', data: { attendance } });
-    } catch (error: any) {
-      return next(wrapError(error));
-    }
-  }
+  static assign = asyncHandler(async (req: Request, res: Response) => {
+    const { userId, email } = req.body;
+    const volunteer = await AttendanceService.assignVolunteer(
+      req.params.eventId,
+      { userId, email },
+      req.user!.id,
+      req.user!.role
+    );
+    return res.status(201).json({ status: 'success', data: { volunteer } });
+  });
 
-  static async getStats(req: Request, res: Response, next: NextFunction) {
-    try {
-      const logs = await AttendanceService.getAttendanceStats(req.params.eventId, req.user!.id, req.user!.role);
-      return res.status(200).json({ status: 'success', data: { attendance: logs } });
-    } catch (error: any) {
-      return next(wrapError(error));
-    }
-  }
+  static scan = asyncHandler(async (req: Request, res: Response) => {
+    const { qrToken, deviceId } = req.body;
+    const attendance = await AttendanceService.scanAttendance(
+      qrToken,
+      req.user!.id,
+      req.user!.role,
+      deviceId
+    );
+    return res.status(201).json({ status: 'success', data: { attendance } });
+  });
 
-  static async revoke(req: Request, res: Response, next: NextFunction) {
-    try {
-      await AttendanceService.revokeAttendance(req.params.id, req.user!.id, req.user!.role);
-      return res.status(200).json({ status: 'success', message: 'Attendance record revoked.' });
-    } catch (error: any) {
-      return next(wrapError(error));
-    }
-  }
+  static manual = asyncHandler(async (req: Request, res: Response) => {
+    const { eventId, identifier } = req.body;
+    const attendance = await AttendanceService.manualCheckIn(
+      eventId,
+      identifier,
+      req.user!.id,
+      req.user!.role
+    );
+    return res.status(201).json({ status: 'success', data: { attendance } });
+  });
 
-  static async removeVolunteer(req: Request, res: Response, next: NextFunction) {
-    try {
-      await AttendanceService.removeVolunteer(req.params.eventId, req.params.userId, req.user!.id, req.user!.role);
-      return res.status(200).json({ status: 'success', message: 'Volunteer removed.' });
-    } catch (error: any) {
-      return next(wrapError(error));
-    }
-  }
+  static scanBatch = asyncHandler(async (req: Request, res: Response) => {
+    const { eventId, scans } = req.body;
+    const results = await AttendanceService.scanBatch(
+      eventId,
+      scans,
+      req.user!.id,
+      req.user!.role
+    );
+    return res.status(200).json({ status: 'success', data: { results } });
+  });
+
+  static getStats = asyncHandler(async (req: Request, res: Response) => {
+    const logs = await AttendanceService.getAttendanceStats(
+      req.params.eventId,
+      req.user!.id,
+      req.user!.role
+    );
+    return res.status(200).json({ status: 'success', data: { attendance: logs } });
+  });
+
+  static revoke = asyncHandler(async (req: Request, res: Response) => {
+    await AttendanceService.revokeAttendance(req.params.id, req.user!.id, req.user!.role);
+    return res.status(200).json({ status: 'success', message: 'Attendance record revoked.' });
+  });
+
+  static removeVolunteer = asyncHandler(async (req: Request, res: Response) => {
+    await AttendanceService.removeVolunteer(
+      req.params.eventId,
+      req.params.userId,
+      req.user!.id,
+      req.user!.role
+    );
+    return res.status(200).json({ status: 'success', message: 'Volunteer removed.' });
+  });
 }

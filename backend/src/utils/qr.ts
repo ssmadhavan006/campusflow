@@ -2,19 +2,13 @@ import crypto from 'crypto';
 import { env } from '../config/env';
 
 /**
- * Ticket tokens are minted once, at registration time, and stored on the
- * Registration row. They are the student's permanent ticket: printable, screenshot-
- * able, and readable by the gate scanner with no network round-trip on the student's
- * side.
- *
- * They therefore MUST NOT carry a mint-time expiry — a student who registers a week
- * in advance (the normal case) would otherwise arrive at the gate with a token the
- * scanner rejects. Validity is instead bound to the *event's* schedule, enforced in
- * `AttendanceService.scanAttendance` via `isWithinScanWindow` below. The timestamp
- * stays in the payload for audit/debugging and to keep every token unique.
+ * Ticket tokens are minted once at registration time as permanent printable tickets.
+ * Validity is bound to the event's schedule (enforced via `isWithinScanWindow`), not
+ * mint time, because students commonly register weeks ahead.
  */
-
 const TOKEN_PARTS = 4;
+const SCAN_WINDOW_OPENS_BEFORE_MS = 12 * 60 * 60 * 1000;
+const SCAN_WINDOW_CLOSES_AFTER_MS = 12 * 60 * 60 * 1000;
 
 export const generateQRToken = (eventId: string, registrationId: string): string => {
   const timestamp = Date.now().toString();
@@ -40,7 +34,6 @@ export const verifyQRToken = (
       .update(payload)
       .digest('hex');
 
-    // Constant-time compare so a forged token can't be brute-forced byte by byte.
     const provided = Buffer.from(signature, 'hex');
     const expected = Buffer.from(expectedSignature, 'hex');
     if (provided.length !== expected.length) return null;
@@ -55,24 +48,19 @@ export const verifyQRToken = (
   }
 };
 
-/** How early gates may start checking students in, before the event's start time. */
-export const SCAN_WINDOW_OPENS_BEFORE_MS = 12 * 60 * 60 * 1000; // 12 hours
-/** How long gates may keep checking students in, after the event's scheduled end. */
-export const SCAN_WINDOW_CLOSES_AFTER_MS = 12 * 60 * 60 * 1000; // 12 hours
+export const getScanWindowBounds = (eventDate: Date, durationMinutes: number) => {
+  const opensAt = new Date(eventDate.getTime() - SCAN_WINDOW_OPENS_BEFORE_MS);
+  const endsAt = new Date(eventDate.getTime() + durationMinutes * 60 * 1000);
+  const closesAt = new Date(endsAt.getTime() + SCAN_WINDOW_CLOSES_AFTER_MS);
+  return { opensAt, endsAt, closesAt };
+};
 
-/**
- * A ticket is scannable only around the event it belongs to. This replaces the old
- * (broken) mint-time expiry: it is the event's clock that matters, not the moment the
- * student happened to register.
- */
 export const isWithinScanWindow = (
   eventDate: Date,
   durationMinutes: number,
   now: Date = new Date()
 ): { ok: true } | { ok: false; reason: string } => {
-  const opensAt = new Date(eventDate.getTime() - SCAN_WINDOW_OPENS_BEFORE_MS);
-  const endsAt = new Date(eventDate.getTime() + durationMinutes * 60 * 1000);
-  const closesAt = new Date(endsAt.getTime() + SCAN_WINDOW_CLOSES_AFTER_MS);
+  const { opensAt, closesAt } = getScanWindowBounds(eventDate, durationMinutes);
 
   if (now < opensAt) {
     return {

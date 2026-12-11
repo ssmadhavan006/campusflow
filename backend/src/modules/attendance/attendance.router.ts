@@ -3,26 +3,40 @@ import {
   AttendanceController,
   AssignVolunteerSchema,
   ScanAttendanceSchema,
+  ManualCheckInSchema,
+  ScanBatchSchema,
 } from './attendance.controller';
 import { validate } from '../../middleware/validate.middleware';
-import { authenticate, authorize } from '../../middleware/auth.middleware';
+import { authenticate } from '../../middleware/auth.middleware';
 import { scanRateLimiter, writeRateLimiter, generalRateLimiter } from '../../middleware/rateLimit.middleware';
-import { Role } from '@prisma/client';
 
 const router = Router();
 
+router.get('/my-scannable-events', authenticate, generalRateLimiter, AttendanceController.myScannableEvents);
 router.post(
   '/scan',
   authenticate,
-  authorize([Role.STUDENT, Role.FACULTY, Role.HOD, Role.ADMIN]),
   scanRateLimiter,
   validate(ScanAttendanceSchema),
   AttendanceController.scan
 );
 router.post(
+  '/manual',
+  authenticate,
+  scanRateLimiter,
+  validate(ManualCheckInSchema),
+  AttendanceController.manual
+);
+router.post(
+  '/scan-batch',
+  authenticate,
+  scanRateLimiter,
+  validate(ScanBatchSchema),
+  AttendanceController.scanBatch
+);
+router.post(
   '/events/:eventId/volunteers',
   authenticate,
-  authorize([Role.STUDENT, Role.FACULTY, Role.HOD, Role.ADMIN]),
   writeRateLimiter,
   validate(AssignVolunteerSchema),
   AttendanceController.assign
@@ -30,23 +44,10 @@ router.post(
 router.delete(
   '/events/:eventId/volunteers/:userId',
   authenticate,
-  authorize([Role.STUDENT, Role.FACULTY, Role.HOD, Role.ADMIN]),
   writeRateLimiter,
   AttendanceController.removeVolunteer
 );
-router.get(
-  '/event/:eventId',
-  authenticate,
-  authorize([Role.STUDENT, Role.FACULTY, Role.HOD, Role.ADMIN]),
-  generalRateLimiter,
-  AttendanceController.getStats
-);
-router.delete(
-  '/revoke/:id',
-  authenticate,
-  authorize([Role.STUDENT, Role.FACULTY, Role.HOD, Role.ADMIN]),
-  writeRateLimiter,
-  AttendanceController.revoke
-);
+router.get('/event/:eventId', authenticate, generalRateLimiter, AttendanceController.getStats);
+router.delete('/revoke/:id', authenticate, writeRateLimiter, AttendanceController.revoke);
 
 export default router;
