@@ -1,33 +1,26 @@
 import nodemailer from 'nodemailer';
+import { env } from '../config/env';
 
 let transporter: nodemailer.Transporter | null = null;
 
-export async function getTransporter(): Promise<nodemailer.Transporter> {
+async function getTransporter(): Promise<nodemailer.Transporter> {
   if (transporter) return transporter;
 
-  const smtpHost = process.env.SMTP_HOST;
-  const smtpPort = parseInt(process.env.SMTP_PORT || '587', 10);
-  const smtpUser = process.env.SMTP_USER;
-  const smtpPass = process.env.SMTP_PASS;
-
-  if (smtpHost && smtpUser && smtpPass) {
+  if (env.SMTP_HOST && env.SMTP_USER && env.SMTP_PASS) {
     transporter = nodemailer.createTransport({
-      host: smtpHost,
-      port: smtpPort,
-      secure: smtpPort === 465,
+      host: env.SMTP_HOST,
+      port: env.SMTP_PORT,
+      secure: env.SMTP_PORT === 465,
       auth: {
-        user: smtpUser,
-        pass: smtpPass,
+        user: env.SMTP_USER,
+        pass: env.SMTP_PASS,
       },
     });
+  } else if (env.IS_PRODUCTION) {
+    throw new Error('SMTP credentials are not configured in production.');
   } else {
-    // Fallback/Dev mode using Ethereal email
     try {
       const testAccount = await nodemailer.createTestAccount();
-      console.log('\n--- [EMAIL SERVICE] Created Ethereal Test Account ---');
-      console.log('Preview URL available after sending the first email.');
-      console.log('---------------------------------------------------\n');
-
       transporter = nodemailer.createTransport({
         host: 'smtp.ethereal.email',
         port: 587,
@@ -39,43 +32,41 @@ export async function getTransporter(): Promise<nodemailer.Transporter> {
       });
     } catch (err) {
       console.error('Failed to create Ethereal SMTP transporter, falling back to mock transporter', err);
-      // Mock transporter that logs to console
       transporter = {
-        sendMail: async (options: any) => {
+        sendMail: async (options: nodemailer.SendMailOptions) => {
           console.log('\n--- [MOCK EMAIL SENDER] ---');
           console.log(`To: ${options.to}`);
           console.log(`Subject: ${options.subject}`);
           console.log(`Body:\n${options.text || options.html}`);
           console.log('---------------------------\n');
           return { messageId: 'mock-id' };
-        }
-      } as any;
+        },
+      } as unknown as nodemailer.Transporter;
     }
   }
 
-  return transporter!;
+  return transporter;
 }
 
 export async function sendEmail(to: string, subject: string, text: string, html?: string) {
-  try {
-    const client = await getTransporter();
-    const from = process.env.SMTP_FROM || 'no-reply@campusflow.com';
-    const info = await client.sendMail({
-      from: `"CampusFlow" <${from}>`,
-      to,
-      subject,
-      text,
-      html,
-    });
+  const client = await getTransporter();
+  const info = await client.sendMail({
+    from: `"CampusFlow" <${env.SMTP_FROM}>`,
+    to,
+    subject,
+    text,
+    html,
+  });
 
-    console.log(`Message sent: ${info.messageId}`);
-    const previewUrl = nodemailer.getTestMessageUrl(info);
-    if (previewUrl) {
-      console.log(`[EMAIL PREVIEW URL] View email: ${previewUrl}`);
-    }
-    return info;
-  } catch (error) {
-    console.error(`Error sending email to ${to}:`, error);
-    throw error;
+  const previewUrl = nodemailer.getTestMessageUrl(info);
+  if (previewUrl) {
+    console.log(`[EMAIL PREVIEW URL] View email: ${previewUrl}`);
   }
+  return info;
+}
+
+export async function sendPasswordResetEmail(to: string, resetUrl: string) {
+  const subject = 'Reset your CampusFlow password';
+  const text = `Use this link within 30 minutes to set a new password for your CampusFlow account:\n\n${resetUrl}\n\nIf you did not request this, you can ignore this email.`;
+  return sendEmail(to, subject, text);
 }

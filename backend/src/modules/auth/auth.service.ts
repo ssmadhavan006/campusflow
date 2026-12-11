@@ -5,18 +5,38 @@ import { prisma } from '../../config/db';
 import { env } from '../../config/env';
 import { Role } from '@prisma/client';
 import { logAudit } from '../../utils/audit';
+import { AUTH_USER_SELECT, AuthUserPayload } from '../../utils/userSelect';
+import { createUserAccount } from '../../domain/users';
+import { sendPasswordResetEmail } from '../../utils/email';
+import { BadRequestError, ServiceUnavailableError, UnauthorizedError } from '../../utils/errors';
 
 export class AuthService {
   static generateAccessToken(userId: string, email: string, role: Role) {
-    return jwt.sign(
-      { userId, email, role },
-      env.JWT_SECRET,
-      { expiresIn: '15m' }
-    );
+    return jwt.sign({ userId, email, role }, env.JWT_SECRET, { expiresIn: '15m' });
   }
 
   static generateRefreshTokenString() {
     return crypto.randomBytes(40).toString('hex');
+  }
+
+  private static async createSession(user: AuthUserPayload) {
+    const accessToken = this.generateAccessToken(user.id, user.email, user.role);
+    const refreshToken = this.generateRefreshTokenString();
+
+    const expiresAt = new Date();
+    expiresAt.setDate(expiresAt.getDate() + 7);
+
+    await prisma.refreshToken.create({
+      data: {
+        token: refreshToken,
+        userId: user.id,
+        expiresAt,
+      },
+    });
+
+    await logAudit(user.id, 'USER_LOGIN', 'User', user.id);
+
+    return { user, accessToken, refreshToken };
   }
 
   static async register(data: {
@@ -27,101 +47,46 @@ export class AuthService {
     department?: string;
     class?: string;
     section?: string;
-    role?: Role;
   }) {
-    const existingUser = await prisma.user.findFirst({
-      where: {
-        OR: [
-          { email: data.email },
-          data.rollNumber ? { rollNumber: data.rollNumber } : {},
-        ].filter((c) => Object.keys(c).length > 0) as any,
-      },
-    });
-
-    if (existingUser) {
-      throw new Error('User with this email or roll number already exists.');
-    }
-
-    const passwordHash = await bcrypt.hash(data.passwordHash, 10);
-
-    const user = await prisma.user.create({
-      data: {
-        email: data.email.toLowerCase(),
-        passwordHash,
+    const user = await createUserAccount(
+      {
+        email: data.email,
+        password: data.passwordHash,
         name: data.name,
-        rollNumber: data.rollNumber || null,
-        department: data.department || null,
-        class: data.class || null,
-        section: data.section || null,
+        rollNumber: data.rollNumber,
+        department: data.department,
+        class: data.class,
+        section: data.section,
         role: Role.STUDENT,
       },
-    });
+      {
+        id: true,
+        email: true,
+        name: true,
+        role: true,
+        class: true,
+        section: true,
+      }
+    );
 
     await logAudit(user.id, 'USER_REGISTER', 'User', user.id, { role: user.role });
 
-    return {
-      id: user.id,
-      email: user.email,
-      name: user.name,
-      role: user.role,
-      class: user.class,
-      section: user.section,
-    };
+    return user;
   }
 
-  static async login(email: string, passwordHash: string) {
+  static async login(email: string, password: string) {
     const user = await prisma.user.findUnique({
       where: { email: email.toLowerCase() },
-      include: {
-        clubMembers: {
-          select: {
-            clubId: true,
-            role: true
-          }
-        }
-      }
+      select: { ...AUTH_USER_SELECT, passwordHash: true },
     });
 
-    if (!user) {
-      throw new Error('Invalid email or password.');
+    if (!user || !(await bcrypt.compare(password, user.passwordHash))) {
+      throw new UnauthorizedError('Invalid email or password.');
     }
 
-    const passwordMatch = await bcrypt.compare(passwordHash, user.passwordHash);
-    if (!passwordMatch) {
-      throw new Error('Invalid email or password.');
-    }
-
-    const accessToken = this.generateAccessToken(user.id, user.email, user.role);
-    const refreshTokenString = this.generateRefreshTokenString();
-
-    const expiresAt = new Date();
-    expiresAt.setDate(expiresAt.getDate() + 7);
-
-    await prisma.refreshToken.create({
-      data: {
-        token: refreshTokenString,
-        userId: user.id,
-        expiresAt,
-      },
-    });
-
-    await logAudit(user.id, 'USER_LOGIN', 'User', user.id);
-
-    return {
-      user: {
-        id: user.id,
-        email: user.email,
-        name: user.name,
-        role: user.role,
-        rollNumber: user.rollNumber,
-        department: user.department,
-        class: user.class,
-        section: user.section,
-        clubMembers: user.clubMembers,
-      },
-      accessToken,
-      refreshToken: refreshTokenString,
-    };
+    const authUser: Record<string, unknown> = { ...user };
+    delete authUser.passwordHash;
+    return this.createSession(authUser as AuthUserPayload);
   }
 
   static async logout(token: string) {
@@ -145,7 +110,7 @@ export class AuthService {
     });
 
     if (!tokenRecord) {
-      throw new Error('Invalid refresh token.');
+      throw new UnauthorizedError('Invalid refresh token.');
     }
 
     if (tokenRecord.revoked || tokenRecord.replacedByTokenId || tokenRecord.expiresAt < new Date()) {
@@ -162,7 +127,7 @@ export class AuthService {
         { token }
       );
 
-      throw new Error('Security alert: Refresh token reuse detected. Access revoked.');
+      throw new UnauthorizedError('Security alert: Refresh token reuse detected. Access revoked.');
     }
 
     const user = tokenRecord.user;
@@ -197,86 +162,146 @@ export class AuthService {
   }
 
   static async googleLogin(email: string, name: string) {
+    const normalizedEmail = email.toLowerCase();
     let user = await prisma.user.findUnique({
-      where: { email: email.toLowerCase() },
-      include: {
-        clubMembers: {
-          select: {
-            clubId: true,
-            role: true
-          }
-        }
-      }
+      where: { email: normalizedEmail },
+      select: AUTH_USER_SELECT,
     });
 
     let isNewUser = false;
 
     if (!user) {
       isNewUser = true;
-      const dummyPassword = crypto.randomUUID();
-      const passwordHash = await bcrypt.hash(dummyPassword, 10);
+      const passwordHash = await bcrypt.hash(crypto.randomUUID(), 10);
 
       user = await prisma.user.create({
         data: {
-          email: email.toLowerCase(),
+          email: normalizedEmail,
           name,
           passwordHash,
-          role: env.ADMIN_EMAILS.includes(email.toLowerCase()) ? 'ADMIN' : 'STUDENT',
+          role: env.ADMIN_EMAILS.includes(normalizedEmail) ? Role.ADMIN : Role.STUDENT,
           isVerified: true,
         },
-        include: {
-          clubMembers: {
-            select: {
-              clubId: true,
-              role: true
-            }
-          }
-        }
+        select: AUTH_USER_SELECT,
       });
       await logAudit(user.id, 'USER_REGISTER', 'User', user.id);
-    } else {
-      if (user.role === 'STUDENT') {
-        if (!user.rollNumber || !user.department) {
-          isNewUser = true;
-        }
-      } else if (user.role === 'FACULTY' || user.role === 'HOD') {
-        if (!user.department) {
-          isNewUser = true;
-        }
-      }
+    } else if (
+      (user.role === Role.STUDENT && (!user.rollNumber || !user.department)) ||
+      ((user.role === Role.FACULTY || user.role === Role.HOD) && !user.department)
+    ) {
+      isNewUser = true;
     }
 
-    const accessToken = this.generateAccessToken(user.id, user.email, user.role);
-    const refreshTokenString = this.generateRefreshTokenString();
+    const session = await this.createSession(user);
+    return { ...session, isNewUser };
+  }
 
+  static async changePassword(
+    userId: string,
+    currentPassword: string,
+    newPassword: string,
+    currentRefreshToken?: string
+  ) {
+    const user = await prisma.user.findUnique({
+      where: { id: userId },
+      select: { id: true, passwordHash: true },
+    });
+    if (!user || !(await bcrypt.compare(currentPassword, user.passwordHash))) {
+      throw new UnauthorizedError('Current password is incorrect.');
+    }
+
+    const newHash = await bcrypt.hash(newPassword, 10);
+    const rotatedRefreshToken = this.generateRefreshTokenString();
     const expiresAt = new Date();
     expiresAt.setDate(expiresAt.getDate() + 7);
 
-    await prisma.refreshToken.create({
-      data: {
-        token: refreshTokenString,
-        userId: user.id,
-        expiresAt,
-      },
+    await prisma.$transaction(async (tx) => {
+      await tx.user.update({ where: { id: userId }, data: { passwordHash: newHash } });
+
+      // Revoke every other active session; rotate the caller's cookie cleanly so refresh never trips reuse detection.
+      await tx.refreshToken.updateMany({
+        where: {
+          userId,
+          revoked: false,
+          ...(currentRefreshToken ? { token: { not: currentRefreshToken } } : {}),
+        },
+        data: { revoked: true },
+      });
+
+      const created = await tx.refreshToken.create({
+        data: { token: rotatedRefreshToken, userId, expiresAt },
+      });
+
+      if (currentRefreshToken) {
+        await tx.refreshToken.updateMany({
+          where: { token: currentRefreshToken, userId, revoked: false },
+          data: { revoked: true, replacedByTokenId: created.id },
+        });
+      }
     });
 
-    await logAudit(user.id, 'USER_LOGIN', 'User', user.id);
+    await logAudit(userId, 'USER_CHANGE_PASSWORD', 'User', userId);
+    return { refreshToken: rotatedRefreshToken };
+  }
 
-    return {
-      user: {
-        id: user.id,
-        email: user.email,
-        name: user.name,
-        role: user.role,
-        rollNumber: user.rollNumber,
-        department: user.department,
-        class: user.class,
-        section: user.section,
-        clubMembers: user.clubMembers,
-      },
-      accessToken,
-      refreshToken: refreshTokenString,
-      isNewUser,
-    };
+  static async forgotPassword(email: string) {
+    const normalizedEmail = email.toLowerCase().trim();
+    const user = await prisma.user.findUnique({
+      where: { email: normalizedEmail },
+      select: { id: true, email: true },
+    });
+    if (!user) return;
+
+    const rawToken = crypto.randomBytes(32).toString('hex');
+    const tokenHash = crypto.createHash('sha256').update(rawToken).digest('hex');
+    const expiresAt = new Date(Date.now() + 30 * 60 * 1000);
+
+    await prisma.$transaction(async (tx) => {
+      await tx.authToken.updateMany({
+        where: { userId: user.id, usedAt: null },
+        data: { usedAt: new Date() },
+      });
+      await tx.authToken.create({
+        data: { userId: user.id, tokenHash, expiresAt },
+      });
+    });
+
+    const resetUrl = `${env.FRONTEND_URL.replace(/\/$/, '')}/reset-password?token=${rawToken}`;
+    try {
+      await sendPasswordResetEmail(user.email, resetUrl);
+    } catch (err) {
+      console.error('[PASSWORD_RESET_EMAIL_ERROR]', err);
+      throw new ServiceUnavailableError('Unable to send password reset email right now.');
+    }
+
+    await logAudit(user.id, 'USER_PASSWORD_RESET_REQUEST', 'User', user.id);
+  }
+
+  static async resetPassword(rawToken: string, newPassword: string) {
+    const tokenHash = crypto.createHash('sha256').update(rawToken).digest('hex');
+    const record = await prisma.authToken.findUnique({ where: { tokenHash } });
+    if (!record || record.usedAt || record.expiresAt < new Date()) {
+      throw new BadRequestError('Reset link is invalid or has expired.');
+    }
+
+    const newHash = await bcrypt.hash(newPassword, 10);
+
+    await prisma.$transaction(async (tx) => {
+      const { count } = await tx.authToken.updateMany({
+        where: { id: record.id, usedAt: null },
+        data: { usedAt: new Date() },
+      });
+      if (count === 0) {
+        throw new BadRequestError('Reset link has already been used.');
+      }
+
+      await tx.user.update({ where: { id: record.userId }, data: { passwordHash: newHash } });
+      await tx.refreshToken.updateMany({
+        where: { userId: record.userId, revoked: false },
+        data: { revoked: true },
+      });
+    });
+
+    await logAudit(record.userId, 'USER_PASSWORD_RESET', 'User', record.userId);
   }
 }
